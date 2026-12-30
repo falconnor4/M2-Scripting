@@ -24,6 +24,7 @@ void ps_color_init(struct ps_color * c, const int32_t * matrix, int gain_r, int 
 struct ps_jpeg
 {
     uint8_t * out;                      /* where the next byte goes */
+    int orientation;                    /* as in EXIF; set before ps_jpeg_begin, 0 = none */
     uint32_t bits;
     int nbits;
     int dc[3];

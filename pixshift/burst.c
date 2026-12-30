@@ -1,0 +1,665 @@
+/* pixshift: any photo -> burst -> one better picture.
+ *
+ * As soon as you take a photo, a few more are taken automatically. Hands always
+ * move by a fraction of a pixel or more, so each has different samples of the
+ * scene. Later, when the camera is idle, they are read back from the card,
+ * aligned (ps_tiles.c) and fused in the background. Touching the shutter button
+ * interrupts that, so the camera is always ready for the next photo.
+ */
+
+#include <module.h>
+#include <dryos.h>
+#include <bmp.h>
+#include <property.h>
+#include <raw.h>
+#include <shoot.h>
+#include <lens.h>
+#include <beep.h>
+#include <menu.h>
+#include <fileprefix.h>
+#include <string.h>
+#include "glue.h"
+#include "ps_cr2.h"
+#include "ps_tiles.h"
+
+#define IDLE_MS       5000              /* start working after this long */
+#define MAX_JOBS      8
+#define STAGING       2048
+#define ALIGN(x, n)   (((x) + (n) - 1) & ~((n) - 1))
+
+volatile int ps_burst_fusing = 0;
+
+static struct job { int first, count; } jobs[MAX_JOBS];         /* file numbers */
+static volatile int num_jobs = 0;
+static volatile int photo_started = 0;
+static volatile int shots = 0;          /* since the camera was last idle */
+static volatile int step_aside = 0;
+static int manual = 0;                  /* user is waiting for the result */
+
+/* ---------------------------------------------------------- taking photos */
+
+static int last_file() { return get_shooting_card()->file_number; }
+static int files_since(int before) { return MOD(last_file() - before, 9999); }
+
+/* The camera wants its memory and CPU back */
+static int busy()
+{
+    return get_halfshutter_pressed() || lens_info.job_state || RECORDING
+        || is_movie_mode() || gui_state == GUISTATE_PLAYMENU || ml_shutdown_requested;
+}
+
+/* Job state is highest during the exposure, and gets lower while the photo is
+ * processed and saved; so, whenever it goes up, that's a new photo. */
+void ps_burst_job_state(int state)
+{
+    static int old = 0;
+    if (state > old) { photo_started = 1; shots++; }
+    old = state;
+}
+
+int  ps_burst_waiting(void) { return num_jobs; }
+
+static int mode_ok()
+{
+    if (is_movie_mode() || is_bulb_mode()) return 0;
+    /* these combine several photos by themselves */
+    if (shooting_mode == SHOOTMODE_NIGHTH || shooting_mode == SHOOTMODE_HDR) return 0;
+    if (is_intervalometer_running() || is_hdr_bracketing_enabled()) return 0;
+    if (lens_info.raw_shutter && raw2shutter_ms(lens_info.raw_shutter) > 1000) return 0;
+    if ((pic_quality & 0x60000) && !(pic_quality & 0xF)) return 1;
+
+    static int told = 0;
+    if (!told) NotifyBox(5000, "Pixel shift needs image quality\nRAW or RAW+JPEG (Canon menu)");
+    told = 1;
+    return 0;
+}
+
+static void add_job(int first, int count)
+{
+    if (num_jobs == MAX_JOBS)
+    {
+        /* too many: forget the oldest one */
+        memmove(jobs, jobs + 1, sizeof(jobs) - sizeof(jobs[0]));
+        num_jobs--;
+    }
+    jobs[num_jobs] = (struct job) { first, count };
+    num_jobs++;
+}
+
+/* how many since file number was "before"; files are saved with some delay */
+static int taken_since(int before) { return MAX(shots, files_since(before)); }
+
+/* Keep the shutter button pressed, until there are "target" photos. ML can do this too
+ * (take_fast_pictures), but it counts files, so it would take too many. */
+static void hold_shutter(int before, int target)
+{
+    int limit = 3000 + target * (1000 + 2 * raw2shutter_ms(lens_info.raw_shutter));
+    lens_setup_af(AF_DISABLE);
+    SW1(1, 50);
+    SW2(1, 0);
+    for (int t = 0; t < limit && taken_since(before) < target && !ml_shutdown_requested; t += 10)
+    {
+        /* nothing happens at all? */
+        if (t > 3000 && taken_since(before) < 2) break;
+        msleep(10);
+    }
+    SW2(0, 50);
+    SW1(0, 50);
+    lens_cleanup_af();
+}
+
+/* The user has just taken a photo; file number was "before" until then */
+static void take_the_rest(int before)
+{
+    int target = ps_burst_frames;
+
+    /* user may be taking a burst already */
+    while (get_halfshutter_pressed() && taken_since(before) < target && !ml_shutdown_requested) msleep(20);
+
+    if (taken_since(before) < target)
+    {
+        int old_drive = -1;
+        if (!is_continuous_drive())
+        {
+            old_drive = drive_mode;
+            lens_set_drivemode(DRIVE_CONTINUOUS);
+            for (int t = 0; t < 500 && !is_continuous_drive(); t += 20) msleep(20);
+        }
+        if (is_continuous_drive()) hold_shutter(before, target);
+        /* one by one, if that's not possible */
+        for (int i = target - MAX(taken_since(before), 1); i > 0 && !ml_shutdown_requested; i--)
+            take_a_pic(AF_DISABLE);
+        if (old_drive >= 0) lens_set_drivemode(old_drive);
+    }
+    beep();                             /* camera may be moved now */
+
+    /* wait until everything is saved */
+    int f = last_file();
+    for (int quiet = 0, t = 0; quiet < 1000 && t < 60000 && !ml_shutdown_requested; t += 50, quiet += 50)
+    {
+        msleep(50);
+        if (lens_info.job_state || last_file() != f) quiet = 0;
+        f = last_file();
+    }
+
+    int count = MIN(files_since(before), PT_MAX_FRAMES);
+    if (count < 2) NotifyBox(3000, "Pixel shift: no burst (%d photo)", count);
+    else add_job(DCIM_WRAP(before + 1), count);
+}
+
+static void fuse_task();
+
+/* called several times per second from shoot task */
+void ps_burst_poll(void)
+{
+    static int known = -1, idle_since = 0;
+    int now = get_ms_clock();
+
+    if (known < 0) known = last_file();
+
+    if (photo_started && !ps_running && ps_burst_mode && mode_ok())
+    {
+        take_the_rest(known);
+        photo_started = shots = 0;
+        known = last_file();
+        idle_since = now = get_ms_clock();
+    }
+    else if (photo_started && ps_burst_fusing) step_aside = 1;  /* next time */
+    else if (!lens_info.job_state)
+    {
+        photo_started = shots = 0;
+        known = last_file();
+    }
+
+    if (busy() || ps_running || gui_menu_shown()) idle_since = now;
+    else if (num_jobs && ps_burst_mode == PS_BURST_AUTO && now - idle_since > IDLE_MS)
+    {
+        idle_since = now;
+        task_create("pixshift_fuse", 0x1e, 0x8000, fuse_task, (void *) 0);
+    }
+}
+
+/* ----------------------------------------------------------- reading files */
+
+static struct
+{
+    struct ps_cr2 cr2[PT_MAX_FRAMES];
+    struct pt_set s;
+    struct pt_out out;
+    struct ps_color color;
+    struct ps_jpeg jpeg;
+    void * slots[PT_MAX_FRAMES];
+    int num_slots;
+    int frame_size, stride;             /* stride: in the temporary file */
+    FILE * spill;
+    int place[PT_MAX_FRAMES];           /* where each frame is: slot, or index in temporary file */
+    /* card -> buf (uncached) -> staging (cached) */
+    FILE * f;
+    uint8_t * buf;
+    int buf_pos, buf_len;
+    int frame, frames;                  /* for progress */
+} B;
+
+static int stop() { return ps_abort_req || step_aside || busy(); }
+
+static void cr2_name(char * name, int size, int num, const char * ext)
+{
+    snprintf(name, size, "%s/%s%04d.%s", get_dcim_dir(), get_file_prefix(), num, ext);
+}
+
+static int read_header(int num, struct ps_cr2 * c)
+{
+    char name[100];
+    cr2_name(name, sizeof(name), num, "CR2");
+    if (!is_file(name)) return 0;
+    FILE * f = FIO_OpenFile(name, O_RDONLY | O_SYNC);
+    if (!f) return 0;
+    int n = FIO_ReadFile(f, B.buf, PS_CR2_HEAD);
+    FIO_CloseFile(f);
+    return n > 0 && ps_cr2_parse(B.buf, n, c);
+}
+
+static int read_some(void * ctx, uint8_t * dst, int size)
+{
+    if (B.buf_pos == B.buf_len)
+    {
+        B.buf_len = FIO_ReadFile(B.f, B.buf, WRITE_SIZE);
+        B.buf_pos = 0;
+        if (B.buf_len <= 0) { B.buf_len = 0; return 0; }
+    }
+    size = MIN(size, B.buf_len - B.buf_pos);
+    memcpy(dst, B.buf + B.buf_pos, size);
+    B.buf_pos += size;
+    return size;
+}
+
+static int decode_progress(int percent)
+{
+    ps_progress("reading", (B.frame * 100 + percent) / B.frames);
+    return !stop();
+}
+
+static int decode(int num, const struct ps_cr2 * c, void * frame, uint8_t * mem /* PS_CR2_WORK + STAGING */)
+{
+    char name[100];
+    cr2_name(name, sizeof(name), num, "CR2");
+    B.f = FIO_OpenFile(name, O_RDONLY | O_SYNC);
+    if (!B.f) return 0;
+    B.buf_pos = B.buf_len = 0;
+    FIO_SeekSkipFile(B.f, c->offset, SEEK_SET);
+    struct ps_cr2_in in = { read_some, 0, mem + PS_CR2_WORK, STAGING };
+    int ok = ps_cr2_decode(c, &in, frame, mem, decode_progress);
+    FIO_CloseFile(B.f);
+    return ok;
+}
+
+/* from masked columns at the left, and from clipped highlights, if any */
+static void find_levels(const struct ps_cr2 * c, const uint8_t * frame, int16_t * line)
+{
+    int hist[256], total = 0, dark = 0, ndark = 0;
+    memset(hist, 0, sizeof(hist));
+    for (int y = c->y1; y < c->y2; y += 16)
+    {
+        ps_unpack_line(frame + y * (c->width / 8 * 14), c->width, line);
+        for (int x = 8; x < c->x1 - 8; x++) { dark += line[x]; ndark++; }
+        for (int x = c->x1; x < c->x2; x++) hist[line[x] >> 6]++;
+        total += c->x2 - c->x1;
+    }
+    int black = ndark > 1000 ? (dark + ndark / 2) / ndark : 0;
+    B.s.black = black > 900 && black < 2600 ? black : 2048;
+
+    int i = 255;
+    for (int sum = 0; i > 0; i--)
+    {
+        sum += hist[i];
+        if (sum > total / 5000) break;
+    }
+    B.s.white = i * 64 > 12500 ? i * 64 : 15000;
+}
+
+/* bring in the sensor lines needed for as many rows as possible, starting at y;
+ * returns how many. */
+static int load_strip(int y, int y_end, const void * evict_mem)
+{
+    struct pt_set * s = &B.s;
+    int used = 0;
+    for (int k = 0; k < s->n; k++) used += s->usable[k];
+    int per_slot = (used + B.num_slots - 1) / B.num_slots;
+    int share = B.frame_size / per_slot & ~63;
+    int lines = MIN(share / s->g.pitch, s->g.height);
+    int rows = MIN(ALIGN(y_end - y, PT_TILE_H), lines & ~(PT_TILE_H - 1));
+    int first[PT_MAX_FRAMES], last[PT_MAX_FRAMES];
+
+    for (;; rows -= PT_TILE_H)
+    {
+        int fits = 1;
+        if (rows <= 0) return 0;
+        for (int k = 0; k < s->n; k++)
+        {
+            if (!s->usable[k]) continue;
+            pt_line_range(s, k, y, y + rows, &first[k], &last[k]);
+            if (last[k] - first[k] > lines) fits = 0;
+        }
+        if (fits) break;
+        /* Strongly rotated? Render what we can; parts that are not in memory are skipped. */
+        if (rows == PT_TILE_H && lines >= PT_TILE_H + 24) break;
+    }
+
+    int i = 0;
+    for (int k = 0; k < s->n; k++)
+    {
+        if (!s->usable[k]) continue;
+        uint8_t * buf = (uint8_t *) B.slots[i / per_slot] + i % per_slot * share;
+        i++;
+        int count = COERCE(last[k] - first[k], 0, lines);
+        int size = count * s->g.pitch;
+        if (size)
+        {
+            FIO_SeekSkipFile(B.spill, (int64_t) B.place[k] * B.stride + first[k] * s->g.pitch, SEEK_SET);
+            if (FIO_ReadFile(B.spill, buf, size) != size) return 0;
+        }
+        s->data[k] = CACHEABLE(buf);
+        s->first[k] = first[k];
+        s->lines[k] = count;
+    }
+    ps_evict_cache(evict_mem);
+    return rows;
+}
+
+/* ------------------------------------------------------------------ fusing */
+
+static const char * render(int num, uint8_t * work, uint8_t * work2, int W, int H)
+{
+    static struct ps_output dng, jpg;
+    memset(&dng, 0, sizeof(dng));
+    memset(&jpg, 0, sizeof(jpg));
+    int want_dng = ps_out_format != 1, want_jpeg = ps_out_format != 0;
+    const int S = B.out.scale;
+    const struct ps_cr2 * c = &B.cr2[B.s.ref];
+
+    const char * msg = "Can't create file";
+    const char * dir = get_dcim_dir();
+    if (want_dng && !ps_out_open(&dng, dir, num, "DNG")) goto end;
+    if (want_jpeg && !ps_out_open(&jpg, dir, num, "JPG")) goto end;
+
+    int gain_r = c->gain_r, gain_b = c->gain_b;
+    if (!gain_r || !gain_b) ps_wb_from_kelvin(raw_info.color_matrix1, 5200, &gain_r, &gain_b);
+
+    if (want_dng)
+    {
+        struct ps_dng_info d = {
+            .width = W, .height = H,
+            .black = B.s.black, .white = B.s.out_white, .cfa = B.s.g.cfa,
+            .color_matrix = raw_info.color_matrix1, .gain_r = gain_r, .gain_b = gain_b,
+            .model = camera_model, .iso = c->iso, .shutter_us = c->shutter_us,
+            .aperture_x10 = c->aperture_x10, .focal_mm = c->focal_mm, .orientation = c->orientation,
+        };
+        ps_dng_header(&d, dng.buf);
+        dng.used = PS_DNG_HEADER_SIZE;
+    }
+
+    /* work: tiles, green, red, blue; work2: raw, JPEG planes */
+    int band = PT_TILE_H * S * W;       /* pixels */
+    pt_init_mem(work);
+    uint16_t * green = (uint16_t *)(work + ALIGN(PT_TILE_MEM, 64));
+    B.out.raw = want_dng ? (uint16_t *) work2 : 0;
+    int8_t * planes = (int8_t *)(work2 + (want_dng ? band * 2 : 0));
+    if (want_jpeg)
+    {
+        B.out.green = green;
+        B.out.rb[0] = green + band;
+        B.out.rb[1] = green + band + band / 4;
+        B.out.sharpen = ps_out_sharpen * 10;
+        ps_color_init(&B.color, raw_info.color_matrix1, gain_r, gain_b, B.s.black, B.s.out_white);
+        B.jpeg.out = jpg.buf;
+        B.jpeg.orientation = c->orientation;
+        ps_jpeg_begin(&B.jpeg, W, H, JPEG_QUALITY);
+    }
+
+    int row_size = W / 8 * 14, loaded = B.spill ? 0 : B.out.h;
+    for (int y = 0; y < B.out.h; y += PT_TILE_H)
+    {
+        msg = "";
+        if (stop()) goto end;
+        ps_progress("fusing", y * 100 / B.out.h);
+
+        if (y >= loaded)
+        {
+            int rows = load_strip(B.out.y0 + y, B.out.y0 + B.out.h, work);
+            msg = "Error reading temporary file";
+            if (!rows) goto end;
+            loaded = y + rows;
+        }
+
+        pt_render_band(&B.s, &B.out, y, work);
+
+        if (want_dng)
+            for (int i = 0; i < PT_TILE_H * S; i++)
+            {
+                if (dng.used + row_size > WRITE_SIZE) ps_out_flush(&dng);
+                ps_pack_line_dng(B.out.raw + i * W, W, dng.buf + dng.used);
+                dng.used += row_size;
+            }
+        if (want_jpeg)
+            for (int Y = 0; Y < PT_TILE_H * S; Y += 16)
+            {
+                int8_t * cb = planes + 16 * W, * cr = cb + 4 * W;
+                for (int i = 0; i < 16; i += 2)
+                    ps_color_rows(&B.color, green + (Y + i) * W, green + (Y + i + 1) * W,
+                        B.out.rb[0] + (Y + i) / 2 * (W / 2), B.out.rb[1] + (Y + i) / 2 * (W / 2), W,
+                        planes + i * W, planes + (i + 1) * W, cb + i / 2 * W / 2, cr + i / 2 * W / 2);
+                ps_jpeg_blocks(&jpg, &B.jpeg, planes, W);
+            }
+
+        msg = "Write error (card full?)";
+        if ((want_dng && !dng.ok) || (want_jpeg && !jpg.ok)) goto end;
+    }
+
+    if (want_jpeg)
+    {
+        ps_jpeg_flush(&jpg, &B.jpeg);
+        ps_jpeg_end(&B.jpeg);
+        ps_jpeg_flush(&jpg, &B.jpeg);
+    }
+    ps_out_flush(&dng);
+    msg = (want_dng && !dng.ok) || (want_jpeg && !jpg.ok) ? "Write error (card full?)" : 0;
+
+end:
+    ps_out_close(&dng, !msg);
+    ps_out_close(&jpg, !msg);
+    return msg;
+}
+
+/* returns 0 = done, "" = interrupted, or an error message */
+static const char * fuse(const struct job * job)
+{
+    const char * msg = 0;
+    struct memSuite * srm = 0, * shoot = 0;
+    void * mem1 = 0, * mem2 = 0, * maps = 0;
+    char spill_name[100];
+    int num[PT_MAX_FRAMES];
+    struct pt_set * s = &B.s;
+    int t0 = get_ms_clock();
+    int S = ps_burst_size ? 2 : 1;
+
+    memset(&B, 0, sizeof(B));
+    B.buf = fio_malloc(WRITE_SIZE);
+    if (!B.buf) return "Not enough memory";
+
+    /* anything that is not a full-size raw photo is left out */
+    for (int i = 0; i < job->count && s->n < PT_MAX_FRAMES; i++)
+    {
+        struct ps_cr2 * c = &B.cr2[s->n];
+        num[s->n] = DCIM_WRAP(job->first + i);
+        if (!read_header(num[s->n], c)) continue;
+        if (s->n && (c->width != B.cr2[0].width || c->height != B.cr2[0].height)) continue;
+        s->n++;
+    }
+    if (s->n < 2) { msg = "No raw photos (CR2) found to fuse"; goto end; }
+    B.frames = s->n;
+
+    const struct ps_cr2 * c = &B.cr2[0];
+    s->g = (struct ps_geom) {
+        .width = c->width, .height = c->height, .pitch = c->width / 8 * 14,
+        .x1 = c->x1, .y1 = c->y1, .x2 = c->x2, .y2 = c->y2,
+        .cfa = 0x02010100,              /* RGGB, as in all Canon photos */
+    };
+    B.frame_size = s->g.pitch * s->g.height;
+    B.stride = ALIGN(B.frame_size, 512);
+
+    /* small things first */
+    int band = PT_TILE_H * S * c->width * S;
+    int map_size = ALIGN(pt_map_size(&s->g), 64);
+    int work_size = MAX(PT_ALIGN_MEM, ALIGN(PT_TILE_MEM, 64) + band * 3);
+    int work2_size = MAX(band * 2 + c->width * S * 24, PS_CR2_WORK + STAGING + c->width * 4);
+    mem1 = fio_malloc(MAX(work_size, EVICT_SIZE));
+    mem2 = fio_malloc(work2_size);
+    maps = fio_malloc(map_size * s->n);
+    void * reserve1 = fio_malloc(WRITE_SIZE);       /* for the output files */
+    void * reserve2 = fio_malloc(WRITE_SIZE);
+    if (mem1 && mem2 && maps && reserve1 && reserve2)
+    {
+        /* This kind of memory doesn't block the shutter button; the other kind does */
+        shoot = shoot_malloc_suite(0);
+        B.num_slots = ps_add_slots(shoot, B.slots, 0, s->n, B.frame_size);
+        if (!B.num_slots && !lens_info.job_state)
+        {
+            srm = srm_malloc_suite(1);
+            B.num_slots = ps_add_slots(srm, B.slots, 0, 1, B.frame_size);
+        }
+    }
+    if (reserve1) fio_free(reserve1);
+    if (reserve2) fio_free(reserve2);
+    if (!B.num_slots) { msg = "Not enough memory"; goto end; }
+    uint8_t * work = CACHEABLE(mem1), * work2 = CACHEABLE(mem2);
+
+    int use_spill = B.num_slots < s->n;
+    int mpix = c->width * c->height / 32768 * S * S;                    /* 32K units */
+    int need = (ps_out_format != 1 ? mpix * 7 / 4 : 0) + (ps_out_format != 0 ? mpix * 3 / 4 : 0) + 100;
+    if (use_spill) need += B.stride / 32768 * s->n;
+    if (get_free_space_32k(get_shooting_card()) < need) { msg = "Not enough space on card"; goto end; }
+    if (use_spill)
+    {
+        snprintf(spill_name, sizeof(spill_name), "%s/PSHIFT.TMP", get_dcim_dir());
+        B.spill = FIO_CreateFile(spill_name);
+        if (!B.spill) { msg = "Can't create temporary file"; goto end; }
+    }
+
+    int placed = 0;
+    for (int k = 0; k < s->n; k++)
+    {
+        uint8_t * slot = B.slots[use_spill ? 0 : placed];
+        uint8_t * frame = CACHEABLE(slot);
+        B.frame = k;
+        s->map[k].px = CACHEABLE((uint8_t *) maps + k * map_size);
+
+        int ok = decode(num[k], &B.cr2[k], frame, work2);
+        if (stop()) { msg = ""; goto end; }
+        if (ok)
+        {
+            int16_t * line = (int16_t *)(work2 + PS_CR2_WORK + STAGING);
+            if (k == 0) find_levels(c, frame, line);
+            pt_make_map(&s->g, frame, s->black, &s->map[k], line);
+            ok = pt_align(s, k, frame, (uint16_t *) work);
+        }
+        s->usable[k] = ok;
+        if (!ok)
+        {
+            /* everything is measured from the first one */
+            if (k == 0) { msg = "Can't read the first photo"; goto end; }
+            continue;
+        }
+        s->data[k] = frame;
+        s->first[k] = 0;
+        s->lines[k] = s->g.height;
+        if (use_spill)
+        {
+            ps_evict_cache(work);
+            if (FIO_WriteFile(B.spill, slot, B.stride) != B.stride) { msg = "Write error (card full?)"; goto end; }
+        }
+        B.place[k] = placed++;
+    }
+
+    int used = pt_prepare(s);
+    if (used < 2) { msg = "Photos could not be aligned\n(blurred, or too different)"; goto end; }
+
+    if (B.spill)
+    {
+        FIO_CloseFile(B.spill);
+        B.spill = FIO_OpenFile(spill_name, O_RDONLY | O_SYNC);
+        if (!B.spill) { FIO_RemoveFile(spill_name); msg = "Error reading temporary file"; goto end; }
+    }
+
+    pt_out_init(s, &B.out, S);
+    int W = B.out.w * S, H = B.out.h * S;
+    int t1 = get_ms_clock();
+    int out_num = ps_next_number();
+    msg = render(out_num, work, work2, W, H);
+    int t2 = get_ms_clock();
+
+    if (!msg)
+    {
+        if (ps_burst_extra)
+            for (int i = 1; i < job->count; i++)
+            {
+                char name[100];
+                cr2_name(name, sizeof(name), DCIM_WRAP(job->first + i), "CR2");
+                FIO_RemoveFile(name);
+                cr2_name(name, sizeof(name), DCIM_WRAP(job->first + i), "JPG");
+                if (is_file(name)) FIO_RemoveFile(name);
+            }
+        NotifyBox(10000, "PSH_%04d: %dx%d, %d MP\n%d of %d photos, from %s%04d\nread %ds, fuse %ds",
+            out_num, W, H, W / 100 * H / 10000, used, s->n, get_file_prefix(), num[0],
+            (t1 - t0) / 1000, (t2 - t1) / 1000);
+    }
+
+end:
+    if (B.spill)
+    {
+        FIO_CloseFile(B.spill);
+        FIO_RemoveFile(spill_name);
+    }
+    /* don't leave dirty cache lines in memory that somebody else will use */
+    if (B.num_slots) ps_evict_cache(B.slots[0]);
+    fio_free(B.buf);
+    if (mem1) fio_free(mem1);
+    if (mem2) fio_free(mem2);
+    if (maps) fio_free(maps);
+    if (srm) srm_free_suite(srm);
+    if (shoot) shoot_free_suite(shoot);
+    return msg;
+}
+
+/* the group of photos that ends with the last one: no pause of more than 3 seconds */
+static int find_last_burst(struct job * job)
+{
+    struct ps_cr2 c;
+    int last = last_file(), time = 0, count = 0;
+    B.buf = fio_malloc(WRITE_SIZE);
+    if (!B.buf) return 0;
+    for (; count < PT_MAX_FRAMES; count++)
+    {
+        if (!read_header(DCIM_WRAP(last - count), &c)) break;
+        if (count && (time - c.time > 3 || time < c.time)) break;
+        time = c.time;
+    }
+    fio_free(B.buf);
+    job->first = DCIM_WRAP(last - count + 1);
+    job->count = count;
+    return count >= 2;
+}
+
+static void fuse_task()
+{
+    if (ps_running) return;
+    ps_running = 1;
+    ps_burst_fusing = 1;
+    ps_abort_req = 0;
+    step_aside = 0;
+
+    if (manual && !num_jobs)
+    {
+        struct job j;
+        if (find_last_burst(&j)) add_job(j.first, j.count);
+        else NotifyBox(3000, "The last photo is not part of a raw burst");
+    }
+
+    while (num_jobs)
+    {
+        struct job j = jobs[0];
+        const char * msg = fuse(&j);
+        if (ps_abort_req) msg = "Pixel shift cancelled\n(menu: Fuse last burst)";
+        else if (msg && !msg[0])
+        {
+            /* the camera is needed for something else; starts again later */
+            if (manual) NotifyBox(3000, "Pixel shift interrupted");
+            break;
+        }
+
+        /* done, for better or worse; the list may have changed meanwhile, but only at the end */
+        num_jobs--;
+        memmove(jobs, jobs + 1, sizeof(jobs) - sizeof(jobs[0]));
+        if (msg) NotifyBox(5000, "%s", msg);
+        beep();
+        if (ps_abort_req) break;
+    }
+
+    manual = 0;
+    ps_burst_fusing = 0;
+    ps_running = 0;
+}
+
+void ps_burst_fuse_now(void)
+{
+    if (ps_running) { NotifyBox(2000, "Already working on it"); return; }
+    msleep(500);                        /* let the menu close */
+    manual = 1;
+    fuse_task();
+}
+
+int ps_burst_step_aside(void)
+{
+    if (ps_burst_fusing) step_aside = 1;
+    for (int t = 0; ps_burst_fusing && t < 10000; t += 50) msleep(50);
+    return !ps_burst_fusing;
+}

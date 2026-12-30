@@ -1,9 +1,10 @@
 Pixel shift
 ===========
 
-Opportunistic pixel shift: uses motion from lens IS to fill in missing detail.
-Saves DNG and JPEG with twice the width and height.
+Turns each photo into a short burst, fused in camera into one picture with up to
+twice the width and height. Handheld, in any photo mode. Image quality must be
+RAW or RAW+JPEG.
 
 :Author: M2-Scripting
 :License: GPL
-:Summary: 2x resolution photos from LiveView raw frames, using lens IS motion
+:Summary: Higher resolution photos: takes a burst, aligns and fuses it

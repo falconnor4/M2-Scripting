@@ -8,6 +8,9 @@
  * With full-resolution LiveView, only a few frames fit in memory. In that case
  * they are kept on the card, and the image is rendered in strips.
  *
+ * That's the "Tripod, LiveView" mode. The other mode, for ordinary photos, is in
+ * burst.c.
+ *
  * All the maths is in ps_core.c and ps_jpeg.c. License: GPL v2 or later.
  */
 
@@ -25,28 +28,28 @@
 #include <beep.h>
 #include <powersave.h>
 #include <string.h>
-#include "ps_core.h"
-#include "ps_jpeg.h"
+#include "glue.h"
 
 #define MIN_FRAMES   4
-#define WRITE_SIZE   (512 * 1024)
-#define EVICT_SIZE   (256 * 1024)
 
 static CONFIG_INT("pixshift.frames", cfg_frames, 16);
 static CONFIG_INT("pixshift.dither", cfg_dither, 2);
 static CONFIG_INT("pixshift.timeout", cfg_timeout, 120);
 static CONFIG_INT("pixshift.delay", cfg_delay, 2);
 static CONFIG_INT("pixshift.sources", cfg_sources, 0);
-static CONFIG_INT("pixshift.format", cfg_format, 2);
-static CONFIG_INT("pixshift.sharpen", cfg_sharpen, 5);
-#define WANT_DNG  (cfg_format != 1)
-#define WANT_JPEG (cfg_format != 0)
-#define JPEG_QUALITY 95
+CONFIG_INT("pixshift.format", ps_out_format, 1);
+CONFIG_INT("pixshift.sharpen", ps_out_sharpen, 5);
+CONFIG_INT("pixshift.burst", ps_burst_mode, PS_BURST_OFF);
+CONFIG_INT("pixshift.burst.frames", ps_burst_frames, 6);
+CONFIG_INT("pixshift.burst.size", ps_burst_size, 1);
+CONFIG_INT("pixshift.burst.extra", ps_burst_extra, 0);
+#define WANT_DNG  (ps_out_format != 1)
+#define WANT_JPEG (ps_out_format != 0)
 
 enum { DITHER_OFF, DITHER_HOLD, DITHER_PULSE };
 
-static volatile int running = 0;
-static volatile int abort_req = 0;
+volatile int ps_running = 0;
+volatile int ps_abort_req = 0;
 
 /* ---------------------------------------------------------------- capture */
 
@@ -61,7 +64,7 @@ static unsigned int pixshift_vsync(unsigned int ctx)
     if (!raw_lv_settings_still_valid())
     {
         /* video mode changed: a frame might not fit in our buffer any more */
-        abort_req = 1;
+        ps_abort_req = 1;
         cap_state = 0;
         return 0;
     }
@@ -88,22 +91,24 @@ static int capture_frame(void * ptr)
     cap_state = 1;
     for (int t = 0; cap_state && t < 5000; t += 10)
     {
-        if (!lv) abort_req = 1;
-        if (abort_req && cap_state == 1) cap_state = 0;
+        if (!lv) ps_abort_req = 1;
+        if (ps_abort_req && cap_state == 1) cap_state = 0;
         msleep(10);
     }
-    if (cap_state) { cap_state = 0; abort_req = 1; }
-    return !abort_req;
+    if (cap_state) { cap_state = 0; ps_abort_req = 1; }
+    return !ps_abort_req;
 }
 
 /* EDMAC writes to RAM behind the CPU's back. The data cache is only 8K, so
  * reading a lot of unrelated memory throws out any stale (or dirty) lines;
  * unlike cache control functions, this works in every ML version.
  * Don't use memory that is a DMA target itself, unless it's the last use. */
-static void evict_cache(const void * mem)
+void ps_evict_cache(const void * mem)
 {
     const volatile uint32_t * p = CACHEABLE(mem);
-    for (int i = 0; i < EVICT_SIZE / 4; i += 8) (void) p[i];
+    /* twice, because which line gets replaced is random */
+    for (int n = 0; n < 2; n++)
+        for (int i = 0; i < EVICT_SIZE / 4; i += 8) (void) p[i];
 }
 
 /* Other features that get in the way. They are switched off through the menu,
@@ -142,7 +147,7 @@ static void restore_conflicts()
 }
 
 /* add all frame-sized pieces of this suite to the list */
-static int add_slots(struct memSuite * suite, void ** slots, int count, int max, int frame_size)
+int ps_add_slots(struct memSuite * suite, void ** slots, int count, int max, int frame_size)
 {
     int size1 = (frame_size + 511) & ~511;
     struct memChunk * chunk = suite ? GetFirstChunkFromSuite(suite) : 0;
@@ -182,9 +187,10 @@ static struct
     struct ps_jpeg jpeg;
 } P;
 
-static void progress(const char * what, int percent)
+void ps_progress(const char * what, int percent)
 {
     powersave_prolong();                /* rendering may take minutes */
+    if (gui_menu_shown()) return;
     bmp_printf(FONT_MED, 0, 60, "Pixel shift: %s %d%%  (MENU: cancel)      ", what, percent);
 }
 
@@ -209,11 +215,11 @@ static const char * collect(uint16_t * cells_mem)
     int unusable = 0, rejected = 0, best_err = 0;
     int t0 = get_ms_clock();
 
-    while (P.n < P.target && !abort_req && get_ms_clock() - t0 < cfg_timeout * 1000)
+    while (P.n < P.target && !ps_abort_req && get_ms_clock() - t0 < cfg_timeout * 1000)
     {
         void * slot = P.slots[P.spill ? 0 : P.n];
         if (!capture_frame(slot)) break;
-        evict_cache(cells_mem);
+        ps_evict_cache(cells_mem);
         P.tried++;
 
         struct ps_motion * m = &P.motion[P.n];
@@ -259,23 +265,14 @@ static const char * collect(uint16_t * cells_mem)
             P.n, P.target, P.tried, unusable);
     }
 
-    if (abort_req) return "Pixel shift cancelled";
+    if (ps_abort_req) return "Pixel shift cancelled";
     if (P.n < MIN_FRAMES) return "Not enough usable motion or detail";
     return 0;
 }
 
 /* ----------------------------------------------------------------- output */
 
-struct output
-{
-    FILE * f;
-    char name[100];
-    uint8_t * buf;                      /* WRITE_SIZE bytes */
-    int used;
-    int ok;
-};
-
-static int out_open(struct output * o, const char * dir, int num, const char * ext)
+int ps_out_open(struct ps_output * o, const char * dir, int num, const char * ext)
 {
     snprintf(o->name, sizeof(o->name), "%s/PSH_%04d.%s", dir, num, ext);
     o->used = 0;
@@ -286,17 +283,17 @@ static int out_open(struct output * o, const char * dir, int num, const char * e
     return o->ok;
 }
 
-static void out_flush(struct output * o)
+void ps_out_flush(struct ps_output * o)
 {
     if (o->ok && o->used && FIO_WriteFile(o->f, o->buf, o->used) != o->used) o->ok = 0;
     o->used = 0;
 }
 
-static void out_close(struct output * o, int keep)
+void ps_out_close(struct ps_output * o, int keep)
 {
     if (o->f)
     {
-        if (keep) out_flush(o);
+        if (keep) ps_out_flush(o);
         FIO_CloseFile(o->f);
         if (!keep || !o->ok) FIO_RemoveFile(o->name);
         o->f = 0;
@@ -333,19 +330,31 @@ static int load_strip(int y, const void * evict_mem)
         P.render.data[k] = CACHEABLE(buf);
         P.render.first[k] = first;
     }
-    evict_cache(evict_mem);
+    ps_evict_cache(evict_mem);
     return rows;
 }
 
-static void jpeg_flush(struct output * o)
+void ps_jpeg_flush(struct ps_output * o, struct ps_jpeg * j)
 {
-    o->used = P.jpeg.out - o->buf;
-    out_flush(o);
-    P.jpeg.out = o->buf;
+    o->used = j->out - o->buf;
+    ps_out_flush(o);
+    j->out = o->buf;
+}
+
+void ps_jpeg_blocks(struct ps_output * o, struct ps_jpeg * j, const int8_t * planes, int W)
+{
+    const int8_t * cb = planes + 16 * W, * cr = cb + 4 * W;
+    for (int x = 0; x < W; x += 16)
+    {
+        int16_t by[4][64], bb[64], br[64];
+        if (j->out - o->buf > WRITE_SIZE - PS_JPEG_MCU_MAX) ps_jpeg_flush(o, j);
+        ps_jpeg_get_mcu(planes, cb, cr, W, x, by, bb, br);
+        ps_jpeg_mcu(j, by, bb, br);
+    }
 }
 
 /* PS_BAND sensor lines -> 2 rows of JPEG blocks */
-static void jpeg_band(struct output * o, int Y, int W, int8_t * planes)
+static void jpeg_band(struct ps_output * o, int Y, int W, int8_t * planes)
 {
     int8_t * py = planes, * cb = planes + 16 * W, * cr = cb + 4 * W;
     for (int y = Y; y < Y + PS_BAND * PS_SCALE; y += 16)
@@ -358,13 +367,7 @@ static void jpeg_band(struct output * o, int Y, int W, int8_t * planes)
             const uint16_t * b = ps_render_rb(&P.render, &P.jplan, 1, (y + i) / 2);
             ps_color_rows(&P.color, g0, g1, r, b, W, py + i * W, py + (i + 1) * W, cb + i / 2 * W / 2, cr + i / 2 * W / 2);
         }
-        for (int x = 0; x < W; x += 16)
-        {
-            int16_t by[4][64], bb[64], br[64];
-            if (P.jpeg.out - o->buf > WRITE_SIZE - PS_JPEG_MCU_MAX) jpeg_flush(o);
-            ps_jpeg_get_mcu(py, cb, cr, W, x, by, bb, br);
-            ps_jpeg_mcu(&P.jpeg, by, bb, br);
-        }
+        ps_jpeg_blocks(o, &P.jpeg, planes, W);
     }
 }
 
@@ -393,7 +396,7 @@ static void get_white_balance(int * gain_r, int * gain_b, int16_t * line_buf)
 
 static const char * render_all(void * work, int8_t * planes, int num, int * W, int * H, int * gap)
 {
-    static struct output dng, jpg;
+    static struct ps_output dng, jpg;
     memset(&dng, 0, sizeof(dng));
     memset(&jpg, 0, sizeof(jpg));
 
@@ -408,8 +411,8 @@ static const char * render_all(void * work, int8_t * planes, int num, int * W, i
 
     const char * msg = "Can't create file";
     const char * dir = get_dcim_dir();
-    if (WANT_DNG && !out_open(&dng, dir, num, "DNG")) goto end;
-    if (WANT_JPEG && !out_open(&jpg, dir, num, "JPG")) goto end;
+    if (WANT_DNG && !ps_out_open(&dng, dir, num, "DNG")) goto end;
+    if (WANT_JPEG && !ps_out_open(&jpg, dir, num, "JPG")) goto end;
 
     if (WANT_DNG)
     {
@@ -446,8 +449,8 @@ static const char * render_all(void * work, int8_t * planes, int num, int * W, i
     for (int y = 0; y < area.h; y += PS_BAND)
     {
         msg = "Pixel shift cancelled";
-        if (abort_req) goto end;
-        progress("rendering", y * 100 / area.h);
+        if (ps_abort_req) goto end;
+        ps_progress("rendering", y * 100 / area.h);
 
         if (y >= loaded)
         {
@@ -467,14 +470,14 @@ static const char * render_all(void * work, int8_t * planes, int num, int * W, i
             *gap = MAX(*gap, P.plan.worst);
             for (int i = 0; i < PS_BAND * PS_SCALE; i++)
             {
-                if (dng.used + row_size > WRITE_SIZE) out_flush(&dng);
+                if (dng.used + row_size > WRITE_SIZE) ps_out_flush(&dng);
                 ps_pack_line_dng(ps_render_row(&P.render, &P.plan, y * PS_SCALE + i), *W, dng.buf + dng.used);
                 dng.used += row_size;
             }
         }
         if (WANT_JPEG)
         {
-            if (!ps_make_jplan(P.ri.cfa_pattern, s, P.n, cfg_sharpen * 10, &P.jplan)) goto end;
+            if (!ps_make_jplan(P.ri.cfa_pattern, s, P.n, ps_out_sharpen * 10, &P.jplan)) goto end;
             jpeg_band(&jpg, y * PS_SCALE, *W, planes);
         }
         msg = "Write error (card full?)";
@@ -483,26 +486,26 @@ static const char * render_all(void * work, int8_t * planes, int num, int * W, i
 
     if (WANT_JPEG)
     {
-        jpeg_flush(&jpg);
+        ps_jpeg_flush(&jpg, &P.jpeg);
         ps_jpeg_end(&P.jpeg);
-        jpeg_flush(&jpg);
+        ps_jpeg_flush(&jpg, &P.jpeg);
     }
-    out_flush(&dng);
+    ps_out_flush(&dng);
     msg = (WANT_DNG && !dng.ok) || (WANT_JPEG && !jpg.ok) ? "Write error (card full?)" : 0;
 
 end:
-    out_close(&dng, !msg);
-    out_close(&jpg, !msg);
+    ps_out_close(&dng, !msg);
+    ps_out_close(&jpg, !msg);
     return msg;
 }
 
 /* DNG code may modify the buffers, so this comes last */
 static const char * save_sources(int num)
 {
-    for (int k = 0; k < P.n && !abort_req; k++)
+    for (int k = 0; k < P.n && !ps_abort_req; k++)
     {
         char filename[100];
-        progress("source frames", k * 100 / P.n);
+        ps_progress("source frames", k * 100 / P.n);
         snprintf(filename, sizeof(filename), "%s/PS%04d%02d.DNG", get_dcim_dir(), num, k);
         struct raw_info src = P.ri;
         src.buffer = P.slots[P.spill ? 0 : k];
@@ -516,7 +519,7 @@ static const char * save_sources(int num)
     return 0;
 }
 
-static int next_number()
+int ps_next_number(void)
 {
     for (int num = 1; num < 9999; num++)
     {
@@ -530,9 +533,9 @@ static int next_number()
 
 static void pixshift_task()
 {
-    if (running) return;
-    running = 1;
-    abort_req = 0;
+    if (!ps_burst_step_aside() || ps_running) return;
+    ps_running = 1;
+    ps_abort_req = 0;
 
     const char * msg = 0;
     struct memSuite * suite1 = 0, * suite2 = 0;
@@ -549,7 +552,7 @@ static void pixshift_task()
     if (msg)
     {
         NotifyBox(3000, "%s", msg);
-        running = 0;
+        ps_running = 0;
         return;
     }
 
@@ -593,18 +596,18 @@ static void pixshift_task()
     if (work && planes)
     {
         suite1 = srm_malloc_suite(0);
-        count = add_slots(suite1, P.slots, 0, P.target, P.ri.frame_size);
+        count = ps_add_slots(suite1, P.slots, 0, P.target, P.ri.frame_size);
         if (count < P.target && !lens_info.job_state)
         {
             suite2 = shoot_malloc_suite(0);
-            count = add_slots(suite2, P.slots, count, P.target, P.ri.frame_size);
+            count = ps_add_slots(suite2, P.slots, count, P.target, P.ri.frame_size);
         }
     }
     if (reserve1) fio_free(reserve1);
     if (reserve2) fio_free(reserve2);
     if (!count) { msg = "Not enough memory"; goto end; }
 
-    int num = next_number();
+    int num = ps_next_number();
 
     /* 32K units; assume 0.75 bytes per pixel for JPEG */
     int mpix = P.g.width * P.g.height / 32768 * PS_SCALE * PS_SCALE;
@@ -665,7 +668,7 @@ end:
         FIO_RemoveFile(spill_name);
     }
     /* don't leave dirty cache lines in memory that somebody else will use */
-    if (P.slots[0]) evict_cache(P.slots[0]);
+    if (P.slots[0]) ps_evict_cache(P.slots[0]);
     if (work) fio_free(work);
     if (planes) fio_free(planes);
     if (suite2) shoot_free_suite(suite2);
@@ -673,19 +676,26 @@ end:
     restore_conflicts();
     beep();
     if (msg) NotifyBox(5000, "%s", msg);
-    running = 0;
+    ps_running = 0;
 }
 
 static unsigned int pixshift_keypress(unsigned int key)
 {
-    if (!running) return 1;
+    if (!ps_running) return 1;
+    if (ps_burst_fusing)
+    {
+        /* in the background: only MENU matters, and only outside of menus */
+        if (key != MODULE_KEY_MENU || gui_menu_shown()) return 1;
+        ps_abort_req = 1;
+        return 0;
+    }
     switch (key)
     {
         case MODULE_KEY_PRESS_SET:
         case MODULE_KEY_MENU:
         case MODULE_KEY_PLAY:
         case MODULE_KEY_TRASH:
-            abort_req = 1;
+            ps_abort_req = 1;
             return 0;
         case MODULE_KEY_PRESS_ZOOMIN:   /* would change the raw geometry */
             return 0;
@@ -695,10 +705,37 @@ static unsigned int pixshift_keypress(unsigned int key)
 
 /* ------------------------------------------------------------------- menu */
 
+/* called for every photo, and a few more times until it is saved */
+PROP_HANDLER(PROP_LAST_JOB_STATE)
+{
+    ps_burst_job_state(buf[0]);
+}
+
+static unsigned int pixshift_shoot(unsigned int ctx)
+{
+    ps_burst_poll();
+    return 0;
+}
+
+static MENU_UPDATE_FUNC(burst_update)
+{
+    if (!ps_burst_mode) return;
+    if (!(pic_quality & 0x60000))
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Set image quality to RAW or RAW+JPEG in Canon menu.");
+    else if (is_movie_mode())
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Not in movie mode.");
+}
+
+static MENU_UPDATE_FUNC(fuse_update)
+{
+    if (ps_burst_fusing) MENU_SET_WARNING(MENU_WARN_ADVICE, "Working on it. MENU (outside of this menu) cancels.");
+    else if (ps_burst_waiting()) MENU_SET_VALUE("%d waiting", ps_burst_waiting());
+}
+
 static MENU_UPDATE_FUNC(start_update)
 {
-    if (running)
-        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Already running.");
+    if (ps_running && !ps_burst_fusing)
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Already ps_running.");
     else if (!lv)
         MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Requires LiveView.");
     else if (!is_manual_focus())
@@ -721,68 +758,121 @@ static struct menu_entry pixshift_menu[] =
     {
         .name = "Pixel shift",
         .select = menu_open_submenu,
-        .update = main_update,
-        .help = "2x resolution photo from many raw LiveView frames, moved by lens IS.",
-        .help2 = "Static scenes only. M mode, manual focus, IS lens, fast shutter.",
+        .priv = &ps_burst_mode,
+        .max = 2,
+        .choices = CHOICES("OFF", "ON", "ON, fuse later"),
+        .update = burst_update,
+        .help = "Turns each photo into a burst, fused into one sharper picture.",
+        .help2 = "Handheld, any photo mode. Image quality must include RAW.",
         .children = (struct menu_entry[]) {
             {
-                .name = "Take picture",
-                .select = run_in_separate_task,
-                .priv = pixshift_task,
-                .update = start_update,
-                .help = "Capture, align, fuse and save. MENU cancels.",
+                .name = "Every photo",
+                .priv = &ps_burst_mode,
+                .max = 2,
+                .choices = CHOICES("OFF", "ON", "ON, fuse later"),
+                .update = burst_update,
+                .help = "Just take a photo and hold still until the beep.",
+                .help2 = "Normal photos.\n"
+                         "Photo becomes a burst; fused when the camera is idle.\n"
+                         "Photo becomes a burst; fused when you tell it to.\n",
             },
             {
-                .name = "Frames",
-                .priv = &cfg_frames,
-                .min = MIN_FRAMES,
-                .max = PS_MAX_FRAMES,
-                .help = "Frames to fuse. More: cleaner and sharper, but slower.",
-                .help2 = "If they don't fit in memory, they are kept on the card meanwhile.",
+                .name = "Frames per photo",
+                .priv = &ps_burst_frames,
+                .min = 2,
+                .max = 16,
+                .help = "Including your own. 4 is fast, 6 is good, 8 is slightly better.",
+            },
+            {
+                .name = "Output size",
+                .priv = &ps_burst_size,
+                .max = 1,
+                .choices = CHOICES("18 MP, fast", "72 MP"),
+                .help = "18 MP still has less noise, and cleaner colour and detail.",
             },
             {
                 .name = "File format",
-                .priv = &cfg_format,
+                .priv = &ps_out_format,
                 .max = 2,
                 .choices = CHOICES("DNG", "JPEG", "DNG+JPEG"),
-                .help = "Raw, ready-to-use, or both. JPEG uses Canon white balance setting.",
+                .help = "Raw, ready-to-use, or both. One of them is faster.",
             },
             {
                 .name = "JPEG sharpening",
-                .priv = &cfg_sharpen,
+                .priv = &ps_out_sharpen,
                 .max = 10,
                 .help = "5: fine detail gets back the contrast lost to pixel size.",
             },
             {
-                .name = "IS dither",
-                .priv = &cfg_dither,
-                .max = 2,
-                .choices = CHOICES("OFF", "Hold", "Pulse"),
-                .help = "How to get some motion out of the lens stabilizer:",
-                .help2 = "Don't touch IS: handheld, or motion from elsewhere.\n"
-                         "Keep half-shutter pressed, let IS drift.\n"
-                         "Also restart IS when it gets stuck in one place.\n",
-            },
-            {
-                .name = "Time limit",
-                .priv = &cfg_timeout,
-                .min = 5,
-                .max = 300,
-                .unit = UNIT_TIME,
-                .help = "Stop looking for useful frames after this time.",
-            },
-            {
-                .name = "Start delay",
-                .priv = &cfg_delay,
-                .max = 10,
-                .unit = UNIT_TIME,
-                .help = "Let the tripod settle after closing the menu.",
-            },
-            {
-                .name = "Save source frames",
-                .priv = &cfg_sources,
+                .name = "Extra photos",
+                .priv = &ps_burst_extra,
                 .max = 1,
-                .help = "Also save each frame as DNG, for fusing on a computer.",
+                .choices = CHOICES("Keep", "Delete when fused"),
+                .help = "What to do with the source photos. The first one is always kept.",
+            },
+            {
+                .name = "Fuse last burst",
+                .select = run_in_separate_task,
+                .priv = ps_burst_fuse_now,
+                .update = fuse_update,
+                .help = "Bursts that are waiting, or else the last photos on the card.",
+            },
+            {
+                .name = "Tripod, LiveView",
+                .select = menu_open_submenu,
+                .update = main_update,
+                .help = "Many raw LiveView frames instead of photos, moved by lens IS.",
+                .help2 = "Silent. Static scenes only, M mode, manual focus, IS lens.",
+                .submenu_width = 700,
+                .children = (struct menu_entry[]) {
+                    {
+                        .name = "Take picture",
+                        .select = run_in_separate_task,
+                        .priv = pixshift_task,
+                        .update = start_update,
+                        .help = "Capture, align, fuse and save. MENU cancels.",
+                    },
+                    {
+                        .name = "Frames",
+                        .priv = &cfg_frames,
+                        .min = MIN_FRAMES,
+                        .max = PS_MAX_FRAMES,
+                        .help = "Frames to fuse. More: cleaner and sharper, but slower.",
+                        .help2 = "If they don't fit in memory, they are kept on the card meanwhile.",
+                    },
+                    {
+                        .name = "IS dither",
+                        .priv = &cfg_dither,
+                        .max = 2,
+                        .choices = CHOICES("OFF", "Hold", "Pulse"),
+                        .help = "How to get some motion out of the lens stabilizer:",
+                        .help2 = "Don't touch IS: motion from elsewhere.\n"
+                                 "Keep half-shutter pressed, let IS drift.\n"
+                                 "Also restart IS when it gets stuck in one place.\n",
+                    },
+                    {
+                        .name = "Time limit",
+                        .priv = &cfg_timeout,
+                        .min = 5,
+                        .max = 300,
+                        .unit = UNIT_TIME,
+                        .help = "Stop looking for useful frames after this time.",
+                    },
+                    {
+                        .name = "Start delay",
+                        .priv = &cfg_delay,
+                        .max = 10,
+                        .unit = UNIT_TIME,
+                        .help = "Let the tripod settle after closing the menu.",
+                    },
+                    {
+                        .name = "Save source frames",
+                        .priv = &cfg_sources,
+                        .max = 1,
+                        .help = "Also save each frame as DNG, for fusing on a computer.",
+                    },
+                    MENU_EOL,
+                },
             },
             MENU_EOL,
         },
@@ -808,7 +898,12 @@ MODULE_INFO_END()
 MODULE_CBRS_START()
     MODULE_CBR(CBR_VSYNC, pixshift_vsync, 0)
     MODULE_CBR(CBR_KEYPRESS, pixshift_keypress, 0)
+    MODULE_CBR(CBR_SHOOT_TASK, pixshift_shoot, 0)
 MODULE_CBRS_END()
+
+MODULE_PROPHANDLERS_START()
+    MODULE_PROPHANDLER(PROP_LAST_JOB_STATE)
+MODULE_PROPHANDLERS_END()
 
 MODULE_CONFIGS_START()
     MODULE_CONFIG(cfg_frames)
@@ -816,6 +911,10 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(cfg_timeout)
     MODULE_CONFIG(cfg_delay)
     MODULE_CONFIG(cfg_sources)
-    MODULE_CONFIG(cfg_format)
-    MODULE_CONFIG(cfg_sharpen)
+    MODULE_CONFIG(ps_out_format)
+    MODULE_CONFIG(ps_out_sharpen)
+    MODULE_CONFIG(ps_burst_mode)
+    MODULE_CONFIG(ps_burst_frames)
+    MODULE_CONFIG(ps_burst_size)
+    MODULE_CONFIG(ps_burst_extra)
 MODULE_CONFIGS_END()

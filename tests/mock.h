@@ -20,7 +20,7 @@ struct mock_file;
 struct raw_info { void * buffer; int width, height, pitch, frame_size, bits_per_pixel, black_level, white_level, cfa_pattern;
     struct { int x1, y1, x2, y2; } active_area; int32_t color_matrix1[18]; };
 struct raw_capture_info { int binning_x, skipping_x, binning_y, skipping_y; };
-struct lens_info { int job_state, raw_iso, aperture, focal_len, wb_mode, kelvin; };
+struct lens_info { int job_state, raw_shutter, raw_iso, aperture, focal_len, wb_mode, kelvin; };
 extern struct raw_info raw_info; extern struct raw_capture_info raw_capture_info; extern struct lens_info lens_info;
 enum { WB_AUTO, WB_SUNNY, WB_SHADE, WB_CLOUDY, WB_TUNGSTEN, WB_FLUORESCENT, WB_FLASH, WB_KELVIN };
 extern int lv, RECORDING; extern char camera_model[];
@@ -45,7 +45,21 @@ FILE * FIO_CreateFile(const char *); FILE * FIO_OpenFile(const char *, unsigned)
 int FIO_ReadFile(FILE *, void *, size_t); int FIO_WriteFile(FILE *, const void *, size_t);
 int64_t FIO_SeekSkipFile(FILE *, int64_t, int); int FIO_RemoveFile(const char *); int is_file(const char *);
 const char * get_dcim_dir(void);
-struct card_info; struct card_info * get_shooting_card(void); int get_free_space_32k(const struct card_info *);
+struct card_info { int file_number; }; struct card_info * get_shooting_card(void); int get_free_space_32k(const struct card_info *);
+
+/* taking photos */
+#define MOD(x,m) ((((int)(x)) % ((int)(m)) + ((int)(m))) % ((int)(m)))
+#define DCIM_WRAP(x) (MOD((x) - 1, 9999) + 1)
+enum { SHOOTMODE_NIGHTH = 0x17, SHOOTMODE_HDR = 0x18, DRIVE_CONTINUOUS = 1, GUISTATE_PLAYMENU = 1 };
+extern int shooting_mode, drive_mode, pic_quality, gui_state, ml_shutdown_requested;
+int get_halfshutter_pressed(void), is_movie_mode(void), is_bulb_mode(void), is_intervalometer_running(void), is_hdr_bracketing_enabled(void);
+int raw2shutter_ms(int), is_continuous_drive(void), take_a_pic(int), lens_setup_af(int), gui_menu_shown(void); void lens_set_drivemode(int), lens_cleanup_af(void), SW2(int, int);
+enum { AF_ENABLE = 1, AF_DISABLE = 0 };
+char * get_file_prefix(void); void task_create(const char *, int, int, void *, void *);
+#define PROP_HANDLER(id) void prop_##id(unsigned int property, void * token, uint32_t * buf, unsigned int len)
+#define MODULE_PROPHANDLERS_START()
+#define MODULE_PROPHANDLER(id)
+#define MODULE_PROPHANDLERS_END()
 
 /* menus are only compiled */
 struct menu_entry { const char * name, * help, * help2, * choices[8]; void * priv; void (*select)(void *, int); void (*update)(struct menu_entry *, void *);
@@ -54,6 +68,7 @@ struct menu_entry { const char * name, * help, * help2, * choices[8]; void * pri
 #define MENU_UPDATE_FUNC(f) void f(struct menu_entry * entry, void * info)
 #define MENU_SET_WARNING(l, ...) printf(__VA_ARGS__)
 #define MENU_SET_RINFO(...) printf(__VA_ARGS__)
+#define MENU_SET_VALUE(...) printf(__VA_ARGS__)
 enum { MENU_WARN_NOT_WORKING, MENU_WARN_ADVICE, UNIT_TIME, IT_ACTION, IT_DICE, IT_SUBMENU };
 #define MENU_EOL { 0 }
 #define menu_open_submenu 0

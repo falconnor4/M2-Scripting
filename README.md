@@ -1,17 +1,67 @@
 # M2-Scripting
 My magic lantern scripts for my EOS M2
 
-## pixshift: pixel shift using lens IS
+## pixshift: higher resolution from several photos
 
-Takes 16 to 32 raw LiveView frames, fuses them in camera, and saves one photo
-with twice the width and height, as DNG, JPEG or both. With full-resolution
-LiveView (5208x3478) that is about 10,400 x 6,900, or **72 MP**.
+Switch it on, take a photo as usual, and hold still for a moment. The module
+takes a few more photos by itself, then fuses them in the background into one
+with less noise, cleaner colour and up to twice the width and height
+(**72 MP** instead of 18). Hands never hold still, and that is what makes it
+work: each photo samples the scene at slightly different points.
 
 **Status: not yet run on a camera.** The image processing is tested on a
 computer and under ARM emulation. The camera-side code runs against a simulated
-camera (vsync, memory, card, menus), which is only as good as its assumptions.
+camera (shutter, card, memory, menus), which is only as good as its assumptions.
+Try it on unimportant photos first.
+
+### Use
+
+1. Copy `pixshift.mo` to `ML/MODULES`, enable it in the Modules menu, restart.
+2. Canon menu: image quality **RAW** or **RAW+JPEG**. Only raw photos can be
+   fused; the module makes the JPEG itself.
+3. *Shoot > Pixel shift*: ON. This is remembered.
+4. Take a photo, in any photo mode, manual or automatic. Hold still until the
+   beep.
+5. Five seconds after you stop using the camera, it starts fusing; progress is
+   shown at the top. The result is `PSH_0001.JPG` (and/or `.DNG`), next to your
+   photos. **Half-press the shutter to interrupt it** at any time and shoot; it
+   starts again later. MENU cancels.
+
+| Setting | |
+|---|---|
+| Every photo | *ON, fuse later* only takes the bursts; use *Fuse last burst* when it suits you |
+| Frames per photo | 4 is fast, 6 is good, 8 is slightly better |
+| Output size | 72 MP, or 18 MP, which takes about a third of the time |
+| File format | JPEG, DNG or both |
+| Extra photos | Keep the source photos (default), or delete all but the first after fusing |
+
+Bursts not yet fused are forgotten when the camera is switched off, but *Fuse
+last burst* finds the last one on the card.
+
+**Speed.** The burst should take a second or two. Fusing is slow: from counted
+instructions, roughly 2 minutes for an 18 MP JPEG and 5 or more for 72 MP, with 6
+photos. This has not been measured on a camera; the message at the end shows the
+real times.
+
+Not used in movie mode, bulb, Handheld Night Scene, HDR Backlight Control, with
+exposures longer than 1 second, or together with ML's intervalometer or HDR
+bracketing. While taking the burst, drive mode is switched to continuous and
+autofocus is moved off the shutter button; both are restored afterwards.
 
 ### How it works
+
+1. Each CR2 is decompressed and compared to the first one in 20 windows. A smooth
+   function fitted through these shifts covers movement, rotation, perspective
+   and lens distortion.
+2. The sharpest photo becomes the reference; blurred ones are left out.
+3. The picture is fused in small tiles, 16 lines high. Within a tile, photos
+   differ by a plain shift, so a few integer filters are enough.
+4. Tiles where something has moved are taken from the reference only.
+
+### Tripod, LiveView mode
+
+Uses 16 to 32 silent raw LiveView frames, moved by the lens stabilizer, instead
+of photos.
 
 Real pixel shift moves the image by exact steps. Magic Lantern has no known way
 to position the lens stabilizer: it can only be started and stopped with
@@ -25,16 +75,15 @@ half-shutter. So this module works the other way around:
 4. Fuse in strips. Within a strip, frames differ by a plain shift, so the filter
    weights repeat every 4x4 output pixels: 16 small integer filters, solved once.
 
-### Use
+To use it:
 
 1. Crop mood: *Crop mode* 1:1, preset *Full-Res LV*, for 72 MP. Any other 1:1
    preset works too, with fewer megapixels and much faster; try one first.
 2. LiveView, M mode, **manual focus**, Dual ISO off, fast shutter if possible.
 3. **Tripod**, or the camera resting on something solid, and a still subject.
-   Lens with IS switched on. Handheld does not work: hands also rotate the
-   camera, and only shifts are corrected.
+   Lens with IS switched on. Not handheld: this mode only corrects shifts.
 4. For 16 frames, leave 700 MB free on the card (1.3 GB for 32).
-5. *Shoot > Pixel shift > Take picture*. SET, MENU or PLAY cancels. The first
+5. *Shoot > Pixel shift > Tripod, LiveView > Take picture*. SET, MENU or PLAY cancels. The first
    beep means that capture is done and the camera may be moved; keep it switched
    on until the second one.
 
@@ -49,33 +98,46 @@ JPEG uses the white balance set in Canon menus; with auto (or custom) white
 balance, the module picks a colour temperature itself. It has its own colours
 and tone curve, so it will not look the same as Canon's JPEG.
 
+Focus pixels are not removed in this mode and may show up as faint dots.
+
 ### Limits
 
-- Moving subjects ghost.
+- Moving subjects are not improved, and may leave traces when they are small or
+  have little contrast.
+- It cannot recover detail the lens does not resolve, or that is lost to motion
+  blur. A fast shutter helps.
 - Why not 3x: tried in simulation. It was 1 dB better than an enlarged 2x photo
   with clean frames, and no better with noisy ones. The size of the pixels blurs
   away anything finer.
-- It cannot recover detail the lens does not resolve.
-- **Focus pixels are not removed** and may show up as faint dots. The usual maps
-  do not fit the 2x photo. "Save source frames" is the way around it for now.
-- Canon's JPEG hardware is not used. Its functions have not been located in the
-  M2 firmware, and calling a wrong address can crash the camera.
+- Lens IS can be switched on and off, but no way to *position* it was found in
+  the firmware, so real pixel shift by exact steps is not possible.
+- Canon's JPEG hardware is not used. Its entry points are known, but not yet the
+  data format it expects.
+- JPEGs have the module's own colours and tone curve, not Canon's picture styles.
 
 ### Build and test
 
     ./build.sh /path/to/magic-lantern-source   # needs gcc-arm-none-eabi, docutils
-    tests/run_tests.sh                         # needs numpy, Pillow; rawpy and qemu-arm optional
+    tests/run_tests.sh                         # needs numpy, Pillow, rawpy; qemu-arm, imagecodecs optional
 
 Build against the source of the Magic Lantern version on your card: the module
 API is version 7 in the older `crop_rec_4k` tree and 8 in
 `magiclantern_simplified`, and the module compiles with both. Older trees also
-need Python 2 and Mercurial. Copy
-`out/pixshift.mo` to `ML/MODULES`, then enable it in the Modules menu.
+need Python 2 and Mercurial.
 
-`tests/run_tests.sh quick` skips the image quality simulation. Its results (PSNR
-against the true 2x image, mean of 2 runs):
+`tests/run_tests.sh quick` skips the image quality simulations. Results, compared
+to the true 2x image:
 
-| Case | PSNR |
+| Handheld photos | PSNR |
+|---|---|
+| 1 photo, enlarged | 29.0 dB |
+| 4 photos | 32.4 dB |
+| 6 photos | 35.6 dB |
+| 8 photos | 35.9 dB |
+| 6 photos, noisy | 34.4 dB |
+| 6 photos, one of them blurred | 35.1 dB |
+
+| Tripod, LiveView | PSNR |
 |---|---|
 | 1 frame | 28.0 dB |
 | 16 frames, no motion | 27.7 dB |

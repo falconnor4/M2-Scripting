@@ -43,6 +43,25 @@ void ps_unpack_line(const void * src, int width, int16_t * dst)
 
 #define SWAP16(x) ((uint16_t)(((x) << 8) | (((x) >> 8) & 0xFF)))
 
+/* same thing backwards */
+void ps_pack_line(const uint16_t * s, int width, void * dst)
+{
+    uint16_t * p = dst;
+    for (int n = width / 8; n > 0; n--)
+    {
+        uint32_t v;
+        v = (s[0] <<  2) | (s[1] >> 12); p[0] = v;
+        v = (s[1] <<  4) | (s[2] >> 10); p[1] = v;
+        v = (s[2] <<  6) | (s[3] >>  8); p[2] = v;
+        v = (s[3] <<  8) | (s[4] >>  6); p[3] = v;
+        v = (s[4] << 10) | (s[5] >>  4); p[4] = v;
+        v = (s[5] << 12) | (s[6] >>  2); p[5] = v;
+        v = (s[6] << 14) |  s[7];        p[6] = v;
+        p += 7;
+        s += 8;
+    }
+}
+
 /* same thing backwards, but big-endian, as DNG wants it */
 void ps_pack_line_dng(const uint16_t * s, int width, void * dst)
 {
@@ -79,29 +98,34 @@ int ps_window_row(const struct ps_geom * g, int win)
     return (top + (bot - top) * win / (PS_WINDOWS - 1)) & ~1;
 }
 
-/* One window, horizontally centred; each entry = R+G+G+B of one Bayer cell. This is colour
+/* Each entry = R+G+G+B of one Bayer cell. This is colour
  * blind, and the 2x2 box suppresses most aliasing. */
-void ps_extract_cells(const struct ps_geom * g, const void * frame, int win, struct ps_cells * c)
+void ps_extract_cells_at(const struct ps_geom * g, const void * frame, int x0, int y0, int w, int h, struct ps_cells * c)
 {
-    int16_t l0[PS_CELLS_W * 2], l1[PS_CELLS_W * 2];
-
-    c->w = MIN(PS_CELLS_W, (g->x2 - g->x1) / 2 - 8) & ~3;
-    c->h = window_h(g);
-
-    int x0 = (((g->x1 + g->x2) / 2 - c->w) + 7) & ~7;
-    int y0 = ps_window_row(g, win) - c->h;
-
+    int16_t l0[PS_CELLS_W * 2 + 16], l1[PS_CELLS_W * 2 + 16];
+    int skip = x0 & 7, len = (skip + w * 2 + 7) & ~7;
     const uint8_t * p = (const uint8_t *) frame + y0 * g->pitch + x0 / 8 * 14;
     uint16_t * out = c->px;
 
-    for (int y = 0; y < c->h; y++)
+    c->w = w;
+    c->h = h;
+    for (int y = 0; y < h; y++)
     {
-        ps_unpack_line(p, c->w * 2, l0); p += g->pitch;
-        ps_unpack_line(p, c->w * 2, l1); p += g->pitch;
-        for (int x = 0; x < c->w; x++)
-            *out++ = l0[2*x] + l0[2*x+1] + l1[2*x] + l1[2*x+1];
+        ps_unpack_line(p, len, l0); p += g->pitch;
+        ps_unpack_line(p, len, l1); p += g->pitch;
+        const int16_t * a = l0 + skip, * b = l1 + skip;
+        for (int x = 0; x < w; x++, a += 2, b += 2)
+            *out++ = a[0] + a[1] + b[0] + b[1];
     }
     smooth(c);
+}
+
+/* one of the standard windows, horizontally centred */
+void ps_extract_cells(const struct ps_geom * g, const void * frame, int win, struct ps_cells * c)
+{
+    int w = MIN(PS_CELLS_W, (g->x2 - g->x1) / 2 - 8) & ~3;
+    int h = window_h(g);
+    ps_extract_cells_at(g, frame, (((g->x1 + g->x2) / 2 - w) + 7) & ~7, ps_window_row(g, win) - h, w, h, c);
 }
 
 /* 3x3 binomial blur, in place. Detail near the sampling limit makes bilinear
@@ -198,56 +222,55 @@ static float i64f(int64_t v)
     return neg ? -f : f;
 }
 
-/* One Gauss-Newton (Lucas-Kanade) step; dx,dy in 1/256 cells */
-static int lk_step(const struct ps_cells * r, const struct ps_cells * c, int * dx, int * dy, int step, int final, int * err)
+/* One Gauss-Newton (Lucas-Kanade) step, accumulated over one or more rectangles */
+struct lk { int64_t gxx, gxy, gyy, gxe, gye, e, gx, gy, ae; int n; };
+
+/* rectangle in ref; dx,dy in 1/256 cells */
+static void lk_add(struct lk * s, const struct ps_cells * r, const struct ps_cells * c, int x0, int y0, int x1, int y1, int dx, int dy, int step)
 {
-    int ix = *dx >> 8, iy = *dy >> 8;
-    int fx = *dx & 255, fy = *dy & 255;
-
-    int m = MAX(ABS(ix), ABS(iy)) + 3;
+    int ix = dx >> 8, iy = dy >> 8;
+    int fx = dx & 255, fy = dy & 255;
     int w = r->w;
-    if (m * 2 + 32 > w || m * 2 + 32 > r->h) return 0;
-
     int w00 = (256 - fx) * (256 - fy) >> 2, w01 = fx * (256 - fy) >> 2;
     int w10 = (256 - fx) * fy >> 2,         w11 = 16384 - w00 - w01 - w10;
 
-    int64_t gxx = 0, gxy = 0, gyy = 0, gxe = 0, gye = 0, sum_e = 0;
-    int64_t sgx = 0, sgy = 0, sae = 0;
-    int n = 0;
-
-    for (int y = m; y < r->h - m; y += step)
+    for (int y = y0; y < y1; y += step)
     {
         const uint16_t * a = r->px + y * w;
         const uint16_t * b = c->px + (y + iy) * w + ix;
         int32_t lgx = 0, lgy = 0, le = 0;
         uint32_t lae = 0;
-        for (int x = m; x < w - m; x++)
+        for (int x = x0; x < x1; x++)
         {
             int32_t gx = (a[x+1] - a[x-1]) >> 1;
             int32_t gy = (a[x+w] - a[x-w]) >> 1;
             uint32_t v = (uint32_t) b[x] * w00 + (uint32_t) b[x+1] * w01
                        + (uint32_t) b[x+w] * w10 + (uint32_t) b[x+w+1] * w11;
             int32_t e = (int32_t)(v >> 14) - a[x];
-            gxx += (int64_t) gx * gx;
-            gxy += (int64_t) gx * gy;
-            gyy += (int64_t) gy * gy;
-            gxe += (int64_t) gx * e;
-            gye += (int64_t) gy * e;
+            s->gxx += (int64_t) gx * gx;
+            s->gxy += (int64_t) gx * gy;
+            s->gyy += (int64_t) gy * gy;
+            s->gxe += (int64_t) gx * e;
+            s->gye += (int64_t) gy * e;
             lgx += gx; lgy += gy; le += e; lae += ABS(e);
         }
-        sgx += lgx; sgy += lgy; sum_e += le; sae += lae;
-        n += w - 2 * m;
+        s->gx += lgx; s->gy += lgy; s->e += le; s->ae += lae;
+        s->n += x1 - x0;
     }
+}
 
-    float in = 1.0f / (float) n;
-    float A = i64f(gxx) * in, B = i64f(gxy) * in, C = i64f(gyy) * in;
-    float mean_e = i64f(sum_e) * in;        /* exposure flicker */
-    float D = i64f(gxe) * in - mean_e * i64f(sgx) * in;
-    float E = i64f(gye) * in - mean_e * i64f(sgy) * in;
+static int lk_solve(const struct lk * s, int * dx, int * dy, int final, int * err)
+{
+    if (!s->n) return 0;
+    float in = 1.0f / (float) s->n;
+    float A = i64f(s->gxx) * in, B = i64f(s->gxy) * in, C = i64f(s->gyy) * in;
+    float mean_e = i64f(s->e) * in;         /* exposure flicker */
+    float D = i64f(s->gxe) * in - mean_e * i64f(s->gx) * in;
+    float E = i64f(s->gye) * in - mean_e * i64f(s->gy) * in;
     float det = A * C - B * B;
     float tr = A + C;
 
-    *err = (int)(i64f(sae) * in);
+    *err = (int)(i64f(s->ae) * in);
 
     /* flat scene, or detail in one direction only? */
     if (tr < 50.0f || det < tr * tr * 0.01f) return 0;
@@ -261,6 +284,40 @@ static int lk_step(const struct ps_cells * r, const struct ps_cells * c, int * d
     if (tx > 512.0f || tx < -512.0f || ty > 512.0f || ty < -512.0f) return 0;
     *dx += (int)(tx + (tx < 0 ? -0.5f : 0.5f));
     *dy += (int)(ty + (ty < 0 ? -0.5f : 0.5f));
+    return 1;
+}
+
+static int lk_step(const struct ps_cells * r, const struct ps_cells * c, int * dx, int * dy, int step, int final, int * err)
+{
+    int m = MAX(ABS(*dx >> 8), ABS(*dy >> 8)) + 3;
+    if (m * 2 + 32 > r->w || m * 2 + 32 > r->h) return 0;
+    struct lk s = {0};
+    lk_add(&s, r, c, m, m, r->w - m, r->h - m, *dx, *dy, step);
+    return lk_solve(&s, dx, dy, final, err);
+}
+
+int ps_refine(const struct ps_cells * ref, const struct ps_cells * cur, const int grad[2][2], struct ps_shift * out)
+{
+    enum { B = 16 };
+    int dx = out->dx / 2, dy = out->dy / 2, err = 0;        /* pixels -> cells */
+    for (int i = 0; i < 3; i++)
+    {
+        struct lk s = {0};
+        for (int y = 0; y < ref->h; y += B)
+            for (int x = 0; x < ref->w; x += B)
+            {
+                int u = x + B / 2 - ref->w / 2, v = y + B / 2 - ref->h / 2;
+                int bx = dx + ((grad[0][0] * u + grad[0][1] * v) >> 8);
+                int by = dy + ((grad[1][0] * u + grad[1][1] * v) >> 8);
+                int x0 = MAX(x, 1), y0 = MAX(y, 1), x1 = MIN(x + B, ref->w - 2), y1 = MIN(y + B, ref->h - 2);
+                if (x0 + (bx >> 8) < 0 || y0 + (by >> 8) < 0 || x1 + (bx >> 8) > ref->w - 2 || y1 + (by >> 8) > ref->h - 2) continue;
+                lk_add(&s, ref, cur, x0, y0, x1, y1, bx, by, 2);
+            }
+        if (s.n < ref->w * ref->h / 6 || !lk_solve(&s, &dx, &dy, i == 2, &err)) return 0;
+    }
+    out->dx = dx * 2;
+    out->dy = dy * 2;
+    out->err = err;
     return 1;
 }
 
@@ -713,7 +770,7 @@ void ps_dng_header(const struct ps_dng_info * i, uint8_t * buf)
     dng_str(&d, 0x10F,  "Canon");
     dng_str(&d, 0x110,  i->model);
     dng_num(&d, 0x111,  LONG, PS_DNG_HEADER_SIZE);
-    dng_num(&d, 0x112,  SHORT, 1);
+    dng_num(&d, 0x112,  SHORT, MAX(i->orientation, 1));
     dng_num(&d, 0x115,  SHORT, 1);
     dng_num(&d, 0x116,  LONG, i->height);
     dng_num(&d, 0x117,  LONG, i->width / 8 * 14 * i->height);

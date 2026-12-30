@@ -83,14 +83,21 @@ struct ps_render
 };
 
 void ps_unpack_line(const void * src, int width, int16_t * dst);
+void ps_pack_line(const uint16_t * src, int width, void * dst);
 void ps_pack_line_dng(const uint16_t * src, int width, void * dst);
 
 /* centre row of a registration window */
 int  ps_window_row(const struct ps_geom * g, int win);
+/* any position (even) and size */
+void ps_extract_cells_at(const struct ps_geom * g, const void * frame, int x0, int y0, int w, int h, struct ps_cells * c);
 void ps_extract_cells(const struct ps_geom * g, const void * frame, int win, struct ps_cells * c);
 
 /* returns 1 = ok, 0 = could not be aligned (too far, or not enough detail) */
 int  ps_register(const struct ps_cells * ref, const struct ps_cells * cur, struct ps_shift * out);
+
+/* Improve an estimate, when the shift varies within the window (rotation): it is
+ * out->dx,dy in the centre; grad[x/y][per cell to the right, down] in 1/65536 cells */
+int  ps_refine(const struct ps_cells * ref, const struct ps_cells * cur, const int grad[2][2], struct ps_shift * out);
 
 /* is the drift within this frame smooth enough to be corrected? */
 int  ps_motion_ok(const struct ps_motion * m);
@@ -129,6 +136,7 @@ struct ps_dng_info
     int gain_r, gain_b;                         /* white balance, Q12 */
     const char * model;
     int iso, shutter_us, aperture_x10, focal_mm;
+    int orientation;                            /* as in EXIF; 0 = 1 = normal */
 };
 /* header is followed by one strip of packed 14-bit data */
 void ps_dng_header(const struct ps_dng_info * d, uint8_t * buf);

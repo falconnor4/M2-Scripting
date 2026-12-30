@@ -256,6 +256,15 @@ void ps_jpeg_begin(struct ps_jpeg * j, int width, int height, int quality)
     static const uint8_t jfif[] = {0xFF,0xD8, 0xFF,0xE0,0,16,'J','F','I','F',0,1,1,1,0,240,0,240,0,0};
     for (unsigned i = 0; i < sizeof(jfif); i++) put_byte(j, jfif[i]);
 
+    if (j->orientation)
+    {
+        /* smallest possible Exif block: only this tag */
+        static const uint8_t exif[] = {0xFF,0xE1,0,34, 'E','x','i','f',0,0, 'M','M',0,42,0,0,0,8, 0,1, 0x01,0x12,0,3,0,0,0,1,0};
+        for (unsigned i = 0; i < sizeof(exif); i++) put_byte(j, exif[i]);
+        put_byte(j, j->orientation);
+        for (int i = 0; i < 6; i++) put_byte(j, 0);
+    }
+
     int scale = quality < 50 ? 5000 / MAX(quality, 1) : 200 - MIN(quality, 100) * 2;
     for (int t = 0; t < 2; t++)
     {
