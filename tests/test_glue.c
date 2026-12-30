@@ -246,7 +246,7 @@ static void run(const char * title, int srm, int shoot)
 }
 /* ---- photos: from files made by test_burst.py */
 int shooting_mode, drive_mode, pic_quality = 0x4060000, gui_state, ml_shutdown_requested;
-static int half, busy_until, shots, next_shot, saved, ignore_drive, touch_at, cancel_at, menu_open, tasks;
+static int stuck, half, busy_until, shots, next_shot, saved, ignore_drive, touch_at, cancel_at, menu_open, tasks;
 int get_halfshutter_pressed(void) { return half || sw1_state; }
 static int sw2_state, af_off;
 void SW2(int v, int wait) { sw2_state = v; msleep(wait); }
@@ -286,11 +286,12 @@ static void burst_shown(const char * b)
 {
     int p;
     CHECK(!menu_open);
+    if (stuck) gui_state = GUISTATE_PLAYMENU;
     if (sscanf(b, "Pixel shift: fusing %d", &p) != 1) p = -1;
     if (touch_at && p >= touch_at) { half = 1; touch_at = 0; }
     if (cancel_at && p >= cancel_at) { CHECK(pixshift_keypress(MODULE_KEY_PLAY) == 1); CHECK(pixshift_keypress(MODULE_KEY_MENU) == 0); cancel_at = 0; }
 }
-static void user_waits(int ms) { while (ms > 0) { msleep(50); ms -= 50; ps_burst_poll(); if (half && !ps_burst_fusing && !lens_info.job_state) { half = 0; } } }
+static void user_waits(int ms) { while (ms > 0) { msleep(50); ms -= 50; ps_burst_poll(); if (stuck && !ps_burst_fusing) gui_state = 0; if (half && !ps_burst_fusing && !lens_info.job_state) { half = 0; } } }
 static void clear_card(void) { for (int i = 0; i < FILES; i++) file_free(&files[i]); }
 static int photos(void) { int n = 0; for (int i = 0; i < FILES; i++) n += strstr(files[i].name, ".CR2") != 0; return n; }
 static void tidy(const char * title)
@@ -302,7 +303,7 @@ static void tidy(const char * title)
 }
 #define OUT(n, e) is_file("B:/DCIM/100CANON/PSH_000" #n "." e)
 
-static int count_files(void) { int n = 0; for (int i = 0; i < FILES; i++) n += files[i].name[0] != 0; return n; }
+static int count_files(void) { int n = 0; for (int i = 0; i < FILES; i++) n += files[i].name[0] && !strstr(files[i].name, ".LOG"); return n; }
 static int same(const char * a, const char * b)
 {
     struct mock_file * x = find(a), * y = find(b);
@@ -374,6 +375,12 @@ static void photo_tests(const char * dir)
     clear_card(); shots = saved = 0; shoot(); while (photos() < 3) user_waits(50);
     CHECK(!OUT(1, "JPG")); card_free = 100000; user_waits(30000);
     CHECK(!OUT(1, "JPG") && photos() == 3 && count_files() == 3); tidy("card full, all shots still there"); card_free = 0x7fffffff;
+
+    /* something in the camera is always busy: don't try forever, and don't delete anything */
+    clear_card(); shots = saved = 0; shoot(); while (photos() < 3) user_waits(50);
+    stuck = 1; user_waits(60000); stuck = 0;
+    CHECK(!OUT(1, "JPG") && photos() == 3 && ps_burst_waiting() == 0 && strstr(last_msg, "reason 5")); tidy("always busy"); gui_state = 0;
+    dump("ML/SETTINGS/PSHIFT.LOG", dir);
 
     /* fuse on demand only; cancel */
     clear_card(); shots = saved = 0; ps_burst_mode = PS_BURST_MANUAL; ps_out_format = 1;

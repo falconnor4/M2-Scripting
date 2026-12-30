@@ -31,11 +31,13 @@
 #define MAX_PIECES    32
 #define CHECK_ROWS    16
 #define HW_TRYING     "ML/SETTINGS/PSHIFT.HW"
+#define MAX_TRIES     3                 /* if something else keeps interrupting us */
+#define LOG_NAME      "ML/SETTINGS/PSHIFT.LOG"
 #define ALIGN(x, n)   (((x) + (n) - 1) & ~((n) - 1))
 
 volatile int ps_burst_fusing = 0;
 
-static struct job { int first, count, ours; } jobs[MAX_JOBS];         /* file numbers */
+static struct job { int first, count, ours, tries; } jobs[MAX_JOBS];         /* file numbers */
 static volatile int num_jobs = 0;
 static volatile int photo_started = 0;
 static volatile int shots = 0;          /* since the camera was last idle */
@@ -47,11 +49,37 @@ static int manual = 0;                  /* user is waiting for the result */
 static int last_file() { return get_shooting_card()->file_number; }
 static int files_since(int before) { return MOD(last_file() - before, 9999); }
 
-/* The camera wants its memory and CPU back */
+/* What happened during the last fusions, for finding problems. The file is written
+ * after each step, so that it's also there when the camera had to be restarted. */
+static char log_text[4096];
+static int log_len = 0;
+
+static void log_save()
+{
+    char * buf = fio_malloc(sizeof(log_text));
+    if (!buf) return;
+    memcpy(buf, log_text, log_len);
+    FILE * f = FIO_CreateFile(LOG_NAME);
+    if (f)
+    {
+        FIO_WriteFile(f, buf, log_len);
+        FIO_CloseFile(f);
+    }
+    fio_free(buf);
+}
+
+#define LOG(fmt, ...) do { \
+        if (log_len < (int) sizeof(log_text) - 100) \
+            log_len += snprintf(log_text + log_len, 100, "%d.%03d " fmt "\n", get_ms_clock() / 1000, get_ms_clock() % 1000, ## __VA_ARGS__); \
+        log_len = MIN(log_len, (int) sizeof(log_text) - 1); \
+        log_save(); \
+    } while (0)
+
+/* The camera wants its memory and CPU back; returns the reason */
 static int busy()
 {
-    return get_halfshutter_pressed() || lens_info.job_state || RECORDING
-        || is_movie_mode() || gui_state == GUISTATE_PLAYMENU || ml_shutdown_requested;
+    return get_halfshutter_pressed() ? 1 : lens_info.job_state ? 2 : RECORDING ? 3
+        : is_movie_mode() ? 4 : gui_state == GUISTATE_PLAYMENU ? 5 : ml_shutdown_requested ? 6 : 0;
 }
 
 /* Job state is highest during the exposure, and gets lower while the photo is
@@ -89,7 +117,7 @@ static void add_job(int first, int count, int ours)
         memmove(jobs, jobs + 1, sizeof(jobs) - sizeof(jobs[0]));
         num_jobs--;
     }
-    jobs[num_jobs] = (struct job) { first, count, ours };
+    jobs[num_jobs] = (struct job) { first, count, ours, 0 };
     num_jobs++;
 }
 
@@ -210,7 +238,13 @@ static struct
     int frame, frames;                  /* for progress */
 } B;
 
-static int stop() { return ps_abort_req || step_aside || busy(); }
+static int stop_reason = 0;             /* the first one; see busy() */
+static int stop()
+{
+    int why = ps_abort_req ? 8 : step_aside ? 7 : busy();
+    if (why && !stop_reason) stop_reason = why;
+    return why;
+}
 
 static void cr2_name(char * name, int size, int num, const char * ext)
 {
@@ -633,6 +667,7 @@ static const char * fuse(const struct job * job)
     void * mem1 = 0, * mem2 = 0, * maps = 0;
     uint8_t * first = 0, * packed_mem = 0;
     char spill_name[100];
+    int mem_total = 0;
     int num[PT_MAX_FRAMES];
     struct pt_set * s = &B.s;
     int t0 = get_ms_clock();
@@ -652,6 +687,7 @@ static const char * fuse(const struct job * job)
         if (s->n && (c->width != B.cr2[0].width || c->height != B.cr2[0].height)) continue;
         s->n++;
     }
+    LOG("job %d+%d: %d raw, %dx%d", job->first, job->count, s->n, B.cr2[0].width, B.cr2[0].height);
     if (s->n < 2) { msg = "No raw photos (CR2) found to fuse"; goto end; }
     B.frames = s->n;
 
@@ -697,6 +733,8 @@ static const char * fuse(const struct job * job)
     }
     if (reserve1) fio_free(reserve1);
     if (reserve2) fio_free(reserve2);
+    for (int i = 0; i < B.pieces; i++) mem_total += (B.mem[i].left + (B.mem[i].p - B.mem[i].start)) / 1024;
+    LOG("memory: %d pieces, %d MB, %d slots%s%s", B.pieces, mem_total / 1024, B.num_slots, first ? "" : ", NO FRAME", packed_mem ? "" : ", no input buffer");
     if (!first) { msg = "Not enough memory"; goto end; }
     uint8_t * work = CACHEABLE(mem1), * work2 = CACHEABLE(mem2);
 
@@ -720,7 +758,9 @@ static const char * fuse(const struct job * job)
         B.frame = k;
         s->map[k].px = CACHEABLE((uint8_t *) maps + k * map_size);
 
+        int hw0 = hw_reads, t = get_ms_clock();
         int ok = decode(num[k], &B.cr2[k], packed_mem, first, work2, work);
+        LOG("photo %d: %s, %s, %d ms", num[k], ok ? "ok" : "FAILED", hw_reads > hw0 ? "hardware" : "software", get_ms_clock() - t);
         if (stop()) { msg = ""; goto end; }
         if (ok)
         {
@@ -755,6 +795,7 @@ static const char * fuse(const struct job * job)
     if (!use_hj) hj_mem = 0;
 
     int used = pt_prepare(s);
+    LOG("aligned: %d of %d%s", used, s->n, B.spill ? ", frames on card" : "");
     if (used < 2) { msg = "Photos could not be aligned\n(blurred, or too different)"; goto end; }
 
     if (B.spill)
@@ -780,14 +821,17 @@ static const char * fuse(const struct job * job)
     int t1 = get_ms_clock();
     int out_num = ps_next_number();
     hj_init(hj_mem, W, H, B.cr2[s->ref].orientation);
+    LOG("render %dx%d, JPEG: %s", W, H, ps_out_format == 0 ? "no" : hj.on ? "hardware" : "software");
     msg = render(out_num, work, work2, W, H);
     if (hj.failed && !stop())
     {
+        LOG("JPEG hardware FAILED in band %d", hj.band);
         ps_burst_hw = 0;
         hj_init(0, W, H, 0);
         msg = render(out_num, work, work2, W, H);
     }
     int t2 = get_ms_clock();
+    LOG("render: %s, %d ms", msg ? msg : "ok", t2 - t1);
 
     if (!msg)
     {
@@ -858,20 +902,32 @@ static void fuse_task()
         else NotifyBox(3000, "The last photo is not part of a raw burst");
     }
 
+    static char stopped[100];
     /* LiveView uses the same hardware as the JPEG encoder, and takes time, too */
+    if (log_len > (int) sizeof(log_text) / 2) log_len = 0;
+    LOG("start: %d jobs, lv %d, hw decode %d, encode %d, enabled %d", num_jobs, lv, ps_hw_ready(), ps_hw_jpeg_ready(), ps_burst_hw);
     int pause = num_jobs && lv && ps_out_format != 0 && ps_burst_hw && ps_hw_jpeg_ready();
-    if (pause) PauseLiveView();
+    if (pause)
+    {
+        PauseLiveView();
+        LOG("LiveView paused: lv %d, busy %d", lv, busy());
+    }
 
     while (num_jobs)
     {
         struct job j = jobs[0];
+        stop_reason = 0;
         const char * msg = fuse(&j);
+        LOG("end: %s, stop reason %d", !msg ? "ok" : msg[0] ? msg : "interrupted", stop_reason);
         if (ps_abort_req) msg = "Pixel shift cancelled\n(menu: Fuse last burst)";
         else if (msg && !msg[0])
         {
             /* the camera is needed for something else; starts again later */
             if (manual) NotifyBox(3000, "Pixel shift interrupted");
-            break;
+            /* reasons other than the user or a new photo might be there forever */
+            if (stop_reason == 1 || stop_reason == 7 || ++jobs[0].tries < MAX_TRIES) break;
+            snprintf(stopped, sizeof(stopped), "Pixel shift gave up (reason %d)\nPhotos are kept. Menu: Fuse last burst", stop_reason);
+            msg = stopped;
         }
 
         /* done, for better or worse; the list may have changed meanwhile, but only at the end */

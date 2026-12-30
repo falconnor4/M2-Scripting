@@ -50,6 +50,9 @@ photos should take roughly 35 seconds for 18 MP and 1.5 minutes for 72 MP.
 These are estimates from counted instructions, not measured on a camera; the
 message at the end shows the real times, with a + where Canon's hardware was used.
 
+**If it doesn't work**, `ML/SETTINGS/PSHIFT.LOG` on the card says what happened. After
+three interruptions by something other than you, it gives up and keeps the photos.
+
 Not used in movie mode, bulb, Handheld Night Scene, HDR Backlight Control, with
 exposures longer than 1 second, or together with ML's intervalometer or HDR
 bracketing. While taking the burst, drive mode is switched to continuous and
