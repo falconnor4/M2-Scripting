@@ -1,0 +1,14 @@
+# module name: max 8 characters
+MODULE_NAME = pixshift
+MODULE_OBJS = pixshift.o ps_core.o
+
+# Newer trees (magiclantern_simplified) put objects in a build dir and have no
+# Makefile.modules; older ones (crop_rec_4k, on which Crop mood is based) do.
+TOP_DIR = ../..
+ifneq ($(wildcard $(TOP_DIR)/modules/Makefile.modules),)
+include $(TOP_DIR)/modules/Makefile.modules
+else
+MODULE_OBJS = $(BUILD_DIR)/pixshift.o $(BUILD_DIR)/ps_core.o
+include $(TOP_DIR)/modules/Makefile
+.DEFAULT_GOAL := $(BUILD_DIR)/module_complete
+endif

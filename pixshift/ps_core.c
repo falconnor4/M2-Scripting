@@ -1,0 +1,637 @@
+/* pixshift: portable core. License: GPL v2 or later.
+ *
+ * Why this is cheap enough for a DIGIC 5:
+ *
+ * All frames differ by a pure translation, so the position of every input
+ * sample relative to the output grid repeats every 2x2 Bayer cell, i.e. every
+ * 4x4 output pixels. Interpolation weights for irregularly spaced samples are
+ * normally computed per pixel; here there are only 16 distinct sets. They are
+ * solved once (ps_make_plan), and rendering is a fixed-point FIR filter:
+ * no per-pixel geometry, divisions, branches or accumulation buffers.
+ */
+
+#include "ps_core.h"
+
+#pragma GCC optimize ("O2")
+
+#define ABS(a)    ((a) < 0 ? -(a) : (a))
+#define MIN(a,b)  ((a) < (b) ? (a) : (b))
+#define MAX(a,b)  ((a) > (b) ? (a) : (b))
+
+/* ---------------------------------------------------------------- packing */
+
+/* 8 pixels in 7 little-endian halfwords, MSB first */
+void ps_unpack_line(const void * src, int width, int16_t * dst)
+{
+    const uint16_t * p = src;
+    for (int n = width / 8; n > 0; n--)
+    {
+        uint32_t a = p[0], b = p[1], c = p[2], d = p[3];
+        dst[0] = a >> 2;
+        dst[1] = ((a << 12) | (b >> 4)) & 0x3FFF;
+        dst[2] = ((b << 10) | (c >> 6)) & 0x3FFF;
+        dst[3] = ((c <<  8) | (d >> 8)) & 0x3FFF;
+        a = p[4]; b = p[5]; c = p[6];
+        dst[4] = ((d <<  6) | (a >> 10)) & 0x3FFF;
+        dst[5] = ((a <<  4) | (b >> 12)) & 0x3FFF;
+        dst[6] = ((b <<  2) | (c >> 14)) & 0x3FFF;
+        dst[7] = c & 0x3FFF;
+        p += 7;
+        dst += 8;
+    }
+}
+
+#define SWAP16(x) ((uint16_t)(((x) << 8) | (((x) >> 8) & 0xFF)))
+
+/* same thing backwards, but big-endian, as DNG wants it */
+void ps_pack_line_dng(const uint16_t * s, int width, void * dst)
+{
+    uint16_t * p = dst;
+    for (int n = width / 8; n > 0; n--)
+    {
+        uint32_t v;
+        v = (s[0] <<  2) | (s[1] >> 12); p[0] = SWAP16(v);
+        v = (s[1] <<  4) | (s[2] >> 10); p[1] = SWAP16(v);
+        v = (s[2] <<  6) | (s[3] >>  8); p[2] = SWAP16(v);
+        v = (s[3] <<  8) | (s[4] >>  6); p[3] = SWAP16(v);
+        v = (s[4] << 10) | (s[5] >>  4); p[4] = SWAP16(v);
+        v = (s[5] << 12) | (s[6] >>  2); p[5] = SWAP16(v);
+        v = (s[6] << 14) |  s[7];        p[6] = SWAP16(v);
+        p += 7;
+        s += 8;
+    }
+}
+
+/* ----------------------------------------------------------- registration */
+
+static void smooth(struct ps_cells * c);
+
+/* Central window, each entry = R+G+G+B of one Bayer cell. This is colour
+ * blind, and the 2x2 box suppresses most aliasing. */
+void ps_extract_cells(const struct ps_geom * g, const void * frame, struct ps_cells * c)
+{
+    int16_t l0[PS_CELLS_W * 2], l1[PS_CELLS_W * 2];
+
+    c->w = MIN(PS_CELLS_W, (g->x2 - g->x1) / 2 - 8) & ~3;
+    c->h = MIN(PS_CELLS_H, (g->y2 - g->y1) / 2 - 8) & ~3;
+
+    int x0 = (((g->x1 + g->x2) / 2 - c->w) + 7) & ~7;
+    int y0 = ((g->y1 + g->y2) / 2 - c->h) & ~1;
+
+    const uint8_t * p = (const uint8_t *) frame + y0 * g->pitch + x0 / 8 * 14;
+    uint16_t * out = c->px;
+
+    for (int y = 0; y < c->h; y++)
+    {
+        ps_unpack_line(p, c->w * 2, l0); p += g->pitch;
+        ps_unpack_line(p, c->w * 2, l1); p += g->pitch;
+        for (int x = 0; x < c->w; x++)
+            *out++ = l0[2*x] + l0[2*x+1] + l1[2*x] + l1[2*x+1];
+    }
+    smooth(c);
+}
+
+/* 3x3 binomial blur, in place. Detail near the sampling limit makes bilinear
+ * interpolation prefer half-cell shifts, which biases the fine alignment. */
+static void smooth(struct ps_cells * c)
+{
+    uint16_t prev[PS_CELLS_W];
+    int w = c->w;
+    for (int y = 0; y < c->h; y++)
+    {
+        uint16_t * p = c->px + y * w;
+        uint32_t a = p[0], b = p[0];
+        for (int x = 0; x < w; x++)
+        {
+            uint32_t n = p[x < w - 1 ? x + 1 : x];
+            p[x] = (a + 2 * b + n + 2) >> 2;
+            a = b; b = n;
+        }
+    }
+    for (int x = 0; x < w; x++) prev[x] = c->px[x];
+    for (int y = 0; y < c->h - 1; y++)
+    {
+        uint16_t * p = c->px + y * w;
+        for (int x = 0; x < w; x++)
+        {
+            uint32_t b = p[x];
+            p[x] = (prev[x] + 2 * b + p[x + w] + 2) >> 2;
+            prev[x] = b;
+        }
+    }
+}
+
+/* derivative of the row/column sums; insensitive to brightness offset */
+static void project(const struct ps_cells * c, int32_t * px, int32_t * py)
+{
+    const uint16_t * p = c->px;
+    for (int x = 0; x < c->w; x++) px[x] = 0;
+    for (int y = 0; y < c->h; y++)
+    {
+        int32_t sum = 0;
+        for (int x = 0; x < c->w; x++)
+        {
+            int32_t v = *p++;
+            px[x] += v;
+            sum += v;
+        }
+        py[y] = sum;
+    }
+    for (int x = 0; x < c->w - 1; x++) px[x] = (px[x+1] - px[x]) >> 4;
+    for (int y = 0; y < c->h - 1; y++) py[y] = (py[y+1] - py[y]) >> 4;
+}
+
+static int match_1d(const int32_t * a, const int32_t * b, int n)
+{
+    int range = MIN(PS_SEARCH, n / 4);
+    uint64_t best = ~0ULL;
+    int best_s = 0;
+    for (int s = -range; s <= range; s++)
+    {
+        uint64_t sad = 0;
+        for (int i = range; i < n - 1 - range; i++)
+        {
+            int32_t d = a[i] - b[i + s];
+            sad += ABS(d);
+        }
+        if (sad < best) { best = sad; best_s = s; }
+    }
+    return best_s;
+}
+
+static uint32_t sad_2d(const struct ps_cells * r, const struct ps_cells * c, int sx, int sy)
+{
+    uint32_t sad = 0;
+    int m = PS_SEARCH + 4;
+    for (int y = m; y < r->h - m; y += 4)
+    {
+        const uint16_t * a = r->px + y * r->w;
+        const uint16_t * b = c->px + (y + sy) * c->w + sx;
+        for (int x = m; x < r->w - m; x += 2)
+        {
+            int d = a[x] - b[x];
+            sad += ABS(d) >> 2;
+        }
+    }
+    return sad;
+}
+
+/* scale so that everything fits a float without 64-bit helper functions */
+static float i64f(int64_t v)
+{
+    int neg = v < 0;
+    uint64_t u = neg ? -v : v;
+    float f = (float)(uint32_t)(u >> 32) * 4294967296.0f + (float)(uint32_t) u;
+    return neg ? -f : f;
+}
+
+/* One Gauss-Newton (Lucas-Kanade) step; dx,dy in 1/256 cells */
+static int lk_step(const struct ps_cells * r, const struct ps_cells * c, int * dx, int * dy, int step, int final, int * err)
+{
+    int ix = *dx >> 8, iy = *dy >> 8;
+    int fx = *dx & 255, fy = *dy & 255;
+
+    int m = MAX(ABS(ix), ABS(iy)) + 3;
+    int w = r->w;
+    if (m * 2 + 32 > w || m * 2 + 32 > r->h) return 0;
+
+    int w00 = (256 - fx) * (256 - fy) >> 2, w01 = fx * (256 - fy) >> 2;
+    int w10 = (256 - fx) * fy >> 2,         w11 = 16384 - w00 - w01 - w10;
+
+    int64_t gxx = 0, gxy = 0, gyy = 0, gxe = 0, gye = 0, sum_e = 0;
+    int64_t sgx = 0, sgy = 0, sae = 0;
+    int n = 0;
+
+    for (int y = m; y < r->h - m; y += step)
+    {
+        const uint16_t * a = r->px + y * w;
+        const uint16_t * b = c->px + (y + iy) * w + ix;
+        int32_t lgx = 0, lgy = 0, le = 0;
+        uint32_t lae = 0;
+        for (int x = m; x < w - m; x++)
+        {
+            int32_t gx = (a[x+1] - a[x-1]) >> 1;
+            int32_t gy = (a[x+w] - a[x-w]) >> 1;
+            uint32_t v = (uint32_t) b[x] * w00 + (uint32_t) b[x+1] * w01
+                       + (uint32_t) b[x+w] * w10 + (uint32_t) b[x+w+1] * w11;
+            int32_t e = (int32_t)(v >> 14) - a[x];
+            gxx += (int64_t) gx * gx;
+            gxy += (int64_t) gx * gy;
+            gyy += (int64_t) gy * gy;
+            gxe += (int64_t) gx * e;
+            gye += (int64_t) gy * e;
+            lgx += gx; lgy += gy; le += e; lae += ABS(e);
+        }
+        sgx += lgx; sgy += lgy; sum_e += le; sae += lae;
+        n += w - 2 * m;
+    }
+
+    float in = 1.0f / (float) n;
+    float A = i64f(gxx) * in, B = i64f(gxy) * in, C = i64f(gyy) * in;
+    float mean_e = i64f(sum_e) * in;        /* exposure flicker */
+    float D = i64f(gxe) * in - mean_e * i64f(sgx) * in;
+    float E = i64f(gye) * in - mean_e * i64f(sgy) * in;
+    float det = A * C - B * B;
+    float tr = A + C;
+
+    *err = (int)(i64f(sae) * in);
+
+    /* flat scene, or detail in one direction only? */
+    if (tr < 50.0f || det < tr * tr * 0.01f) return 0;
+
+    /* gradients no stronger than the mismatch: just noise, or not the same scene */
+    if (final && tr < 2.0f * (float) *err * (float) *err) return 0;
+
+    /* content moves by +d => cur(x + d + t) - ref = grad * t */
+    float tx = -(C * D - B * E) / det * 256.0f;
+    float ty = -(A * E - B * D) / det * 256.0f;
+    if (tx > 512.0f || tx < -512.0f || ty > 512.0f || ty < -512.0f) return 0;
+    *dx += (int)(tx + (tx < 0 ? -0.5f : 0.5f));
+    *dy += (int)(ty + (ty < 0 ? -0.5f : 0.5f));
+    return 1;
+}
+
+int ps_register(const struct ps_cells * ref, const struct ps_cells * cur, struct ps_shift * out)
+{
+    if (ref->w < 160 || ref->h < 160) return 0;
+
+    /* coarse: independent x/y search on projections (additions only) */
+    int32_t ax[PS_CELLS_W], ay[PS_CELLS_H], bx[PS_CELLS_W], by[PS_CELLS_H];
+    project(ref, ax, ay);
+    project(cur, bx, by);
+    int sx = match_1d(ax, bx, ref->w);
+    int sy = match_1d(ay, by, ref->h);
+
+    /* projections may be one or two cells off; walk downhill in 2D */
+    uint32_t best = sad_2d(ref, cur, sx, sy);
+    for (int iter = 0; iter < 6; iter++)
+    {
+        int bx0 = sx, by0 = sy;
+        for (int j = -1; j <= 1; j++)
+            for (int i = -1; i <= 1; i++)
+            {
+                int tx = bx0 + i, ty = by0 + j;
+                if ((!i && !j) || ABS(tx) > PS_SEARCH || ABS(ty) > PS_SEARCH) continue;
+                uint32_t s = sad_2d(ref, cur, tx, ty);
+                if (s < best) { best = s; sx = tx; sy = ty; }
+            }
+        if (sx == bx0 && sy == by0) break;
+    }
+
+    /* fine: sub-pixel */
+    int dx = sx * 256, dy = sy * 256;
+    int err = 0;
+    static const uint8_t steps[] = {4, 2, 2, 1};
+    for (int i = 0; i < 4; i++)
+        if (!lk_step(ref, cur, &dx, &dy, steps[i], i == 3, &err)) return 0;
+
+    if (ABS(dx - sx * 256) > 384 || ABS(dy - sy * 256) > 384) return 0;
+
+    out->dx = dx * 2;       /* cells -> pixels */
+    out->dy = dy * 2;
+    out->err = err;
+    return 1;
+}
+
+/* --------------------------------------------------------------- planning */
+
+static int isqrt(uint32_t v)
+{
+    uint32_t r = 0, b = 1u << 30;
+    while (b > v) b >>= 2;
+    while (b)
+    {
+        if (v >= r + b) { v -= r + b; r = (r >> 1) + b; }
+        else r >>= 1;
+        b >>= 2;
+    }
+    return r;
+}
+
+/* wrap into -half..half of the Bayer period */
+static int wrap(int d) { return ((d + PS_ONE) & (2 * PS_ONE - 1)) - PS_ONE; }
+
+int ps_novelty(const struct ps_shift * list, int n, const struct ps_shift * s)
+{
+    uint32_t best = 0x7FFFFFFF;
+    for (int i = 0; i < n; i++)
+    {
+        int x = wrap(s->dx - list[i].dx), y = wrap(s->dy - list[i].dy);
+        uint32_t d = x * x + y * y;
+        if (d < best) best = d;
+    }
+    return isqrt(best);
+}
+
+int ps_wanted(const struct ps_shift * list, int n, const struct ps_shift * s, int target, int rejected)
+{
+    /* n evenly spread points are about period/sqrt(n) apart; start near that,
+     * and get less picky as long as nothing suitable shows up */
+    int thr = 2 * PS_ONE * 205 / isqrt(target << 16);   /* 0.8 * period / sqrt */
+    for (int i = 0; i < rejected && thr > 8; i++)
+        thr = thr * 15 / 16;
+    return ps_novelty(list, n, s) >= thr;
+}
+
+/* Gaussian elimination with partial pivoting; solution replaces last column */
+#define SYS (PS_MAX_TAPS + 1)
+static int solve(float m[SYS][SYS + 1], int n)
+{
+    for (int c = 0; c < n; c++)
+    {
+        int p = c;
+        for (int r = c + 1; r < n; r++)
+            if (ABS(m[r][c]) > ABS(m[p][c])) p = r;
+        if (ABS(m[p][c]) < 1e-6f) return 0;
+        for (int k = 0; k <= n; k++)
+        {
+            float t = m[c][k]; m[c][k] = m[p][k]; m[p][k] = t;
+        }
+        for (int r = 0; r < n; r++)
+        {
+            if (r == c) continue;
+            float f = m[r][c] / m[c][c];
+            for (int k = c; k <= n; k++) m[r][k] -= f * m[c][k];
+        }
+    }
+    for (int r = 0; r < n; r++) m[r][n] /= m[r][r];
+    return 1;
+}
+
+/* rational quadratic covariance: positive definite, no libm needed */
+static float cov(int dx, int dy)
+{
+    float r2 = (float)(dx * dx + dy * dy) * (1.0f / (PS_ONE * PS_ONE));
+    return 1.0f / (1.0f + r2 * 0.7f);
+}
+#define NOISE_VAR 0.03f
+
+struct cand { int frame, di, dj, dx, dy; uint32_t d2; };
+
+int ps_make_plan(const struct ps_geom * g, const struct ps_shift * s, int n, int taps, struct ps_plan * plan)
+{
+    if (n < 1 || n > PS_MAX_FRAMES || taps < 1 || taps > PS_MAX_TAPS) return 0;
+
+    /* green at (0,0)? (GRBG / GBRG) */
+    int green_even = (g->cfa & 0xFF) == 1;
+
+    plan->taps = taps;
+    plan->worst = 0;
+    float noise = 0;
+
+    for (int Y = 0; Y < 4; Y++)
+    for (int X = 0; X < 4; X++)
+    {
+        int cx = X & 1, cy = Y & 1;
+        int green = ((cx ^ cy) == 0) == green_even;
+
+        /* position of this output pixel, in reference pixels */
+        int u = X * (PS_ONE / 2) - PS_ONE / 4;
+        int v = Y * (PS_ONE / 2) - PS_ONE / 4;
+
+        /* the closest samples of the same colour, sorted by distance */
+        struct cand best[PS_MAX_TAPS];
+        int nb = 0;
+        for (int k = 0; k < n; k++)
+        for (int alt = 0; alt <= green; alt++)
+        {
+            int px = cx ^ alt, py = cy ^ alt;
+            int pu = u + s[k].dx - px * PS_ONE;
+            int pv = v + s[k].dy - py * PS_ONE;
+            struct cand c;
+            c.frame = k;
+            c.di = ((pu + PS_ONE) >> 9) * 2 + px;
+            c.dj = ((pv + PS_ONE) >> 9) * 2 + py;
+            c.dx = c.di * PS_ONE - s[k].dx - u;
+            c.dy = c.dj * PS_ONE - s[k].dy - v;
+            c.d2 = c.dx * c.dx + c.dy * c.dy;
+
+            int i = nb < taps ? nb++ : taps;
+            while (i > 0 && best[i-1].d2 > c.d2)
+            {
+                if (i < taps) best[i] = best[i-1];
+                i--;
+            }
+            if (i < taps) best[i] = c;
+        }
+
+        plan->worst = MAX(plan->worst, isqrt(best[0].d2));
+
+        /* ordinary kriging: best unbiased linear estimate from these samples */
+        float m[SYS][SYS + 1];
+        for (int i = 0; i < nb; i++)
+        {
+            for (int j = 0; j < nb; j++)
+                m[i][j] = cov(best[i].dx - best[j].dx, best[i].dy - best[j].dy) + (i == j ? NOISE_VAR : 0);
+            m[i][nb] = m[nb][i] = 1.0f;
+            m[i][nb+1] = cov(best[i].dx, best[i].dy);
+        }
+        m[nb][nb] = 0;
+        m[nb][nb+1] = 1.0f;
+        if (!solve(m, nb + 1)) return 0;
+
+        /* quantize; the sum must be exact so that black level is preserved */
+        int sum = 0;
+        struct ps_tap * t = plan->tap[Y][X];
+        for (int i = 0; i < taps; i++)
+        {
+            int k = i < nb ? i : 0;
+            float w = i < nb ? m[i][nb+1] : 0;
+            t[i].frame = best[k].frame;
+            t[i].di = best[k].di;
+            t[i].dj = best[k].dj;
+            t[i].w = (int)(w * 8192.0f + (w < 0 ? -0.5f : 0.5f));
+            sum += t[i].w;
+            noise += w * w;
+        }
+        t[0].w += 8192 - sum;
+    }
+    plan->noise_pct = isqrt((uint32_t)(noise * (10000.0f / 16)));
+
+    /* area covered by all frames */
+    int m = 0;
+    for (int k = 0; k < n; k++)
+        m = MAX(m, MAX(ABS(s[k].dx), ABS(s[k].dy)));
+    m = (m >> 8) + 4;
+    plan->x0 = (g->x1 + m + 7) & ~7;
+    plan->y0 = (g->y1 + m + 1) & ~1;
+    plan->w = (g->x2 - m - plan->x0) & ~3;
+    plan->h = (g->y2 - m - plan->y0) & ~1;
+    return plan->w > 0 && plan->h > 0;
+}
+
+/* -------------------------------------------------------------- rendering */
+
+int ps_render_mem(const struct ps_geom * g, int nframes)
+{
+    int len = (g->width + 7) & ~7;
+    return nframes * 4 * len * 2 + (g->width / 2 + 8) * 4 + (g->width * 2 + 16) * 2 + 64;
+}
+
+void ps_render_init(struct ps_render * r, const struct ps_geom * g, const struct ps_plan * p,
+                    const void * const * frames, int nframes, void * mem)
+{
+    r->g = g;
+    r->plan = p;
+    r->frames = frames;
+    r->nframes = nframes;
+    r->line_len = (g->width + 7) & ~7;
+    r->acc = mem;
+    r->lines = (int16_t *)(r->acc + g->width / 2 + 8);
+    r->out = (uint16_t *)(r->lines + nframes * 4 * r->line_len);
+    for (int k = 0; k < PS_MAX_FRAMES; k++)
+        for (int i = 0; i < 4; i++)
+            r->tag[k][i] = -1;
+}
+
+/* Rows used by one output row span at most 3 lines per frame, and move
+ * monotonically, so 4 cached lines guarantee each one is unpacked only once. */
+static const int16_t * get_line(struct ps_render * r, int k, int row)
+{
+    int slot = row & 3;
+    int16_t * line = r->lines + (k * 4 + slot) * r->line_len;
+    if (r->tag[k][slot] != row)
+    {
+        ps_unpack_line((const uint8_t *) r->frames[k] + row * r->g->pitch, r->g->width, line);
+        r->tag[k][slot] = row;
+    }
+    return line;
+}
+
+static void fir_first(int32_t * acc, const int16_t * a, int wa, const int16_t * b, int wb, int n)
+{
+    do
+    {
+        *acc++ = 4096 + *a * wa + *b * wb;      /* rounding included */
+        a += 2; b += 2;
+    }
+    while (--n);
+}
+
+static void fir_next(int32_t * acc, const int16_t * a, int wa, const int16_t * b, int wb, int n)
+{
+    do
+    {
+        *acc++ += *a * wa + *b * wb;
+        a += 2; b += 2;
+    }
+    while (--n);
+}
+
+const uint16_t * ps_render_row(struct ps_render * r, int Y)
+{
+    const struct ps_plan * p = r->plan;
+    int n = p->w / 2;
+    int row0 = p->y0 + (Y >> 2) * 2;
+
+    for (int X = 0; X < 4; X++)
+    {
+        const struct ps_tap * t = p->tap[Y & 3][X];
+        for (int i = 0; i < p->taps; i += 2)
+        {
+            const struct ps_tap * a = t + i;
+            const struct ps_tap * b = i + 1 < p->taps ? a + 1 : a;
+            const int16_t * la = get_line(r, a->frame, row0 + a->dj) + p->x0 + a->di;
+            const int16_t * lb = get_line(r, b->frame, row0 + b->dj) + p->x0 + b->di;
+            int wb = b == a ? 0 : b->w;
+            if (i == 0) fir_first(r->acc, la, a->w, lb, wb, n);
+            else        fir_next (r->acc, la, a->w, lb, wb, n);
+        }
+
+        const int32_t * acc = r->acc;
+        uint16_t * out = r->out + X;
+        for (int x = n; x > 0; x--)
+        {
+            int32_t v = *acc++ >> 13;
+            if ((uint32_t) v > 16383) v = v < 0 ? 0 : 16383;
+            *out = v;
+            out += 4;
+        }
+    }
+    return r->out;
+}
+
+/* -------------------------------------------------------------------- DNG */
+
+struct dng_writer { uint8_t * buf; int ifd, ext, count_pos, count; };
+
+static void put16(uint8_t * p, uint32_t v) { p[0] = v; p[1] = v >> 8; }
+static void put32(uint8_t * p, uint32_t v) { put16(p, v); put16(p + 2, v >> 16); }
+
+static uint8_t * dng_entry(struct dng_writer * d, int tag, int type, int count, int bytes)
+{
+    uint8_t * e = d->buf + d->ifd;
+    put16(e, tag); put16(e + 2, type); put32(e + 4, count);
+    d->ifd += 12;
+    put16(d->buf + d->count_pos, ++d->count);
+    if (bytes <= 4) return e + 8;
+    put32(e + 8, d->ext);
+    uint8_t * p = d->buf + d->ext;
+    d->ext += (bytes + 1) & ~1;
+    return p;
+}
+
+enum { BYTE = 1, ASCII = 2, SHORT = 3, LONG = 4, RATIONAL = 5, SRATIONAL = 10 };
+
+static void dng_num(struct dng_writer * d, int tag, int type, uint32_t v)
+{
+    put32(dng_entry(d, tag, type, 1, 4), v);
+}
+
+static void dng_str(struct dng_writer * d, int tag, const char * s)
+{
+    int n = 0;
+    while (s[n]) n++;
+    uint8_t * p = dng_entry(d, tag, ASCII, n + 1, n + 1);
+    for (int i = 0; i < n; i++) p[i] = s[i];
+}
+
+static void dng_rat(struct dng_writer * d, int tag, int type, const int32_t * v, int n)
+{
+    uint8_t * p = dng_entry(d, tag, type, n, n * 8);
+    for (int i = 0; i < n * 2; i++) put32(p + i * 4, v[i]);
+}
+
+void ps_dng_header(const struct ps_dng_info * i, uint8_t * buf)
+{
+    static const int32_t neutral[] = {473635, 1000000, 1000000, 1000000, 624000, 1000000};
+    struct dng_writer d = { .buf = buf, .ifd = 10, .ext = 512, .count_pos = 8 };
+
+    for (int k = 0; k < PS_DNG_HEADER_SIZE; k++) buf[k] = 0;
+    put32(buf, 0x002A4949);
+    put32(buf + 4, 8);
+
+    dng_num(&d, 0xFE,   LONG, 0);
+    dng_num(&d, 0x100,  LONG, i->width);
+    dng_num(&d, 0x101,  LONG, i->height);
+    dng_num(&d, 0x102,  SHORT, 14);
+    dng_num(&d, 0x103,  SHORT, 1);
+    dng_num(&d, 0x106,  SHORT, 0x8023);
+    dng_str(&d, 0x10F,  "Canon");
+    dng_str(&d, 0x110,  i->model);
+    dng_num(&d, 0x111,  LONG, PS_DNG_HEADER_SIZE);
+    dng_num(&d, 0x112,  SHORT, 1);
+    dng_num(&d, 0x115,  SHORT, 1);
+    dng_num(&d, 0x116,  LONG, i->height);
+    dng_num(&d, 0x117,  LONG, i->width / 8 * 14 * i->height);
+    dng_num(&d, 0x11C,  SHORT, 1);
+    dng_str(&d, 0x131,  "Magic Lantern pixshift");
+    put32(dng_entry(&d, 0x828D, SHORT, 2, 4), 0x00020002);
+    put32(dng_entry(&d, 0x828E, BYTE, 4, 4), i->cfa);
+    if (i->shutter_us > 0)
+        dng_rat(&d, 0x829A, RATIONAL, (const int32_t[]) {i->shutter_us, 1000000}, 1);
+    if (i->aperture_x10 > 0)
+        dng_rat(&d, 0x829D, RATIONAL, (const int32_t[]) {i->aperture_x10, 10}, 1);
+    if (i->iso > 0)
+        dng_num(&d, 0x8827, SHORT, i->iso);
+    if (i->focal_mm > 0)
+        dng_rat(&d, 0x920A, RATIONAL, (const int32_t[]) {i->focal_mm, 1}, 1);
+    put32(dng_entry(&d, 0xC612, BYTE, 4, 4), 0x00000301);
+    put32(dng_entry(&d, 0xC613, BYTE, 4, 4), 0x00000101);
+    dng_str(&d, 0xC614, i->model);
+    dng_num(&d, 0xC61A, LONG, i->black);
+    dng_num(&d, 0xC61D, LONG, i->white);
+    dng_rat(&d, 0xC621, SRATIONAL, i->color_matrix, 9);
+    dng_rat(&d, 0xC628, RATIONAL, neutral, 3);
+    dng_num(&d, 0xC65A, SHORT, 21);
+}
