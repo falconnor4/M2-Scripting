@@ -38,7 +38,7 @@ void pt_make_map(const struct ps_geom * g, const void * frame, int black, struct
     for (int y = 0; y < m->h; y++, out += m->w)
     {
         for (int x = 0; x < m->w; x++) out[x] = 0;
-        for (int i = 0; i < PT_BLOCK; i += 4)       /* every other pair of lines */
+        for (int i = 0; i < PT_BLOCK; i += 8)       /* two pairs of lines are enough */
         {
             const uint8_t * p = (const uint8_t *) frame + (y0 + y * PT_BLOCK + i) * g->pitch;
             ps_unpack_line(p, g->width, l0);
@@ -48,7 +48,7 @@ void pt_make_map(const struct ps_geom * g, const void * frame, int black, struct
             {
                 int s = 0;
                 for (int j = 0; j < PT_BLOCK; j += 4) s += a[j] + a[j+1] + b[j] + b[j+1];
-                out[x] += MAX((s >> 4) - black, 0);
+                out[x] += MAX((s >> 3) - black * 2, 0);
             }
         }
     }
@@ -224,7 +224,7 @@ int pt_align(struct pt_set * s, int k, const void * frame, uint16_t * mem)
 
         ref.w = PT_WIN_W; ref.h = PT_WIN_H; ref.px = mem + i * size;
         struct ps_shift d;
-        if (!ps_register(&ref, &cur, &d)) continue;
+        if (!ps_register(&ref, &cur, 0, &d)) continue;
         p[i].d[0] = d.dx + (cx - x0) * PS_ONE;
         p[i].d[1] = d.dy + (cy - y0) * PS_ONE;
         p[i].ok = 1;
@@ -673,41 +673,41 @@ static void block_sums(const uint8_t * p, int stride, int w, int sx, int sy, int
 {
     int fx = sx >> 5, fy = sy >> 5;                     /* 1/16 cells */
     int before[BLK] = {0}, part[BLK] = {0};
-    for (int i = 0; i <= w / 2; i++, p += 2)
+
+    /* Two columns of Bayer cells at once: sums of the first cell in each block, and the other three */
+    uint32_t first[BLK + 1][COLS * 2 + 2], rest[BLK][COLS * 2 + 2];
+    int skip = (uintptr_t) p >> 1 & 1;
+    const uint32_t * line = (const uint32_t *)(p - skip * 2);
+    stride /= 4;
+    for (int i = 0; i <= (w / 2 + skip) / 2; i++, line++)
     {
-        /* one column of Bayer cells, two pixels at once: t = sum of low + 256 * high bytes, h = sum of high bytes */
-        const uint8_t * q = p;
-        #define TWO_ROWS \
-        { \
-            uint32_t v = *(const uint16_t *) q; q += stride; \
-            uint32_t z = *(const uint16_t *) q; q += stride; \
-            t += v; h += v >> 8; t += z; h += z >> 8; \
-        }
-        int top = 0;
-        for (int j = 0; j <= BLK; j++)
+        const uint32_t * q = line;
+        const uint32_t mask = 0x00FF00FF;
+        uint32_t v, t;
+        #define ROW v = *q; q += stride; t += v & mask; t += v >> 8 & mask;
+        for (int j = 0; j < BLK; j++)
         {
-            uint32_t t = 0, h = 0;
-            TWO_ROWS
-            int s = (t - 255 * h) * fy, col = 0;
-            if (j < BLK)
+            t = 0; ROW ROW                      first[j][i] = t;
+            t = 0; ROW ROW ROW ROW ROW ROW      rest[j][i] = t;
+        }
+        t = 0; ROW ROW                          first[BLK][i] = t;
+        #undef ROW
+    }
+
+    for (int j = 0; j < BLK; j++)
+    {
+        const uint16_t * a = (const uint16_t *) first[j] + skip, * b = (const uint16_t *) rest[j] + skip;
+        const uint16_t * n = (const uint16_t *) first[j + 1] + skip;    /* a part of the block below */
+        for (int i = 0; i <= w / 2; i++)
+        {
+            int c = (a[i] + b[i]) * 16 + (n[i] - a[i]) * fy;
+            if (!(i & 3))
             {
-                TWO_ROWS TWO_ROWS TWO_ROWS
-                col = (t - 255 * h) * 16 - s;
+                if (i) sum[j][i / 4 - 1] = part[j] + (c - before[j]) * fx;
+                before[j] = c;
+                part[j] = 0;
             }
-            if (j)
-            {
-                /* with a part of the first cell of the block below */
-                int c = top + s;
-                int z = i & 3, k = j - 1;
-                if (!z)
-                {
-                    if (i) sum[k][i / 4 - 1] = part[k] + (c - before[k]) * fx;
-                    before[k] = c;
-                    part[k] = 0;
-                }
-                part[k] += c * 16;
-            }
-            top = col;
+            part[j] += c * 16;
         }
     }
 }   /* 64 pixels * 256 */

@@ -225,37 +225,61 @@ static float i64f(int64_t v)
 /* One Gauss-Newton (Lucas-Kanade) step, accumulated over one or more rectangles */
 struct lk { int64_t gxx, gxy, gyy, gxe, gye, e, gx, gy, ae; int n; };
 
-/* rectangle in ref; dx,dy in 1/256 cells */
+/* gradients: x in the low half, y in the high half; then the difference */
+static void lk_diff(const uint16_t * a, const uint16_t * b, int w, int dx, int n, uint32_t w00, uint32_t w01, uint32_t w10, uint32_t w11, uint32_t * out)
+{
+    const uint16_t * b1 = b + w;
+    const uint16_t * up = a - w, * down = a + w;
+    for (; n > 0; n--, a += dx, b += dx, b1 += dx, up += dx, down += dx)
+    {
+        uint32_t v = b[0] * w00 + b[1] * w01 + b1[0] * w10 + b1[1] * w11;
+        int gx = (a[1] - a[-1]) >> 2, gy = (*down - *up) >> 2;
+        *out++ = (gx & 0xFFFF) | (uint32_t) gy << 16;
+        *out++ = ((int)(v >> 14) - a[0]) >> 2;
+    }
+}
+
+static void lk_sum(struct lk * s, const uint32_t * p, int n)
+{
+    int32_t gx = 0, gy = 0, e = 0, ae = 0;
+    while (n > 0)
+    {
+        int32_t xx = 0, xy = 0, yy = 0, xe = 0, ye = 0;
+        const uint32_t * end = p + MIN(n, 8) * 2;
+        n -= 8;
+        do
+        {
+            uint32_t g = *p++;
+            int16_t X = g, Y = g >> 16, E = *p++;
+            xx += X * X; xy += X * Y; yy += Y * Y; xe += X * E; ye += Y * E;
+            gx += X; gy += Y; e += E; ae += ABS(E);
+        }
+        while (p != end);
+        s->gxx += xx; s->gxy += xy; s->gyy += yy; s->gxe += xe; s->gye += ye;
+    }
+    s->gx += gx; s->gy += gy; s->e += e; s->ae += ae;
+}
+
+/* Rectangle in ref; dx,dy in 1/256 cells. Most of the time for alignment is spent here.
+ * With a step, only every other column is used, which is enough as the cells are smooth. Gradients are halved and errors
+ * divided by 4 (that is still below the noise), so that products of 8 pixels fit in
+ * 32 bits, whatever the picture is; lk_solve undoes this. */
 static void lk_add(struct lk * s, const struct ps_cells * r, const struct ps_cells * c, int x0, int y0, int x1, int y1, int dx, int dy, int step)
 {
     int ix = dx >> 8, iy = dy >> 8;
     int fx = dx & 255, fy = dy & 255;
-    int w = r->w;
+    int w = r->w, xstep = step > 1 ? 2 : 1, n = (x1 - x0) / xstep;
     int w00 = (256 - fx) * (256 - fy) >> 2, w01 = fx * (256 - fy) >> 2;
     int w10 = (256 - fx) * fy >> 2,         w11 = 16384 - w00 - w01 - w10;
 
     for (int y = y0; y < y1; y += step)
     {
-        const uint16_t * a = r->px + y * w;
-        const uint16_t * b = c->px + (y + iy) * w + ix;
-        int32_t lgx = 0, lgy = 0, le = 0;
-        uint32_t lae = 0;
-        for (int x = x0; x < x1; x++)
-        {
-            int32_t gx = (a[x+1] - a[x-1]) >> 1;
-            int32_t gy = (a[x+w] - a[x-w]) >> 1;
-            uint32_t v = (uint32_t) b[x] * w00 + (uint32_t) b[x+1] * w01
-                       + (uint32_t) b[x+w] * w10 + (uint32_t) b[x+w+1] * w11;
-            int32_t e = (int32_t)(v >> 14) - a[x];
-            s->gxx += (int64_t) gx * gx;
-            s->gxy += (int64_t) gx * gy;
-            s->gyy += (int64_t) gy * gy;
-            s->gxe += (int64_t) gx * e;
-            s->gye += (int64_t) gy * e;
-            lgx += gx; lgy += gy; le += e; lae += ABS(e);
-        }
-        s->gx += lgx; s->gy += lgy; s->e += le; s->ae += lae;
-        s->n += x1 - x0;
+        uint32_t buf[PS_CELLS_W * 2];
+        const uint16_t * a = r->px + y * w + x0;
+        const uint16_t * b = c->px + (y + iy) * w + ix + x0;
+        lk_diff(a, b, w, xstep, n, w00, w01, w10, w11, buf);
+        lk_sum(s, buf, n);
+        s->n += n;
     }
 }
 
@@ -263,14 +287,15 @@ static int lk_solve(const struct lk * s, int * dx, int * dy, int final, int * er
 {
     if (!s->n) return 0;
     float in = 1.0f / (float) s->n;
-    float A = i64f(s->gxx) * in, B = i64f(s->gxy) * in, C = i64f(s->gyy) * in;
-    float mean_e = i64f(s->e) * in;         /* exposure flicker */
-    float D = i64f(s->gxe) * in - mean_e * i64f(s->gx) * in;
-    float E = i64f(s->gye) * in - mean_e * i64f(s->gy) * in;
+    float in2 = in * 2.0f, in4 = in * 4.0f, in8 = in * 8.0f;     /* see lk_add */
+    float A = i64f(s->gxx) * in4, B = i64f(s->gxy) * in4, C = i64f(s->gyy) * in4;
+    float mean_e = i64f(s->e) * in4;         /* exposure flicker */
+    float D = i64f(s->gxe) * in8 - mean_e * i64f(s->gx) * in2;
+    float E = i64f(s->gye) * in8 - mean_e * i64f(s->gy) * in2;
     float det = A * C - B * B;
     float tr = A + C;
 
-    *err = (int)(i64f(s->ae) * in);
+    *err = (int)(i64f(s->ae) * in4);
 
     /* flat scene, or detail in one direction only? */
     if (tr < 50.0f || det < tr * tr * 0.01f) return 0;
@@ -300,7 +325,7 @@ int ps_refine(const struct ps_cells * ref, const struct ps_cells * cur, const in
 {
     enum { B = 16 };
     int dx = out->dx / 2, dy = out->dy / 2, err = 0;        /* pixels -> cells */
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < 2; i++)
     {
         struct lk s = {0};
         for (int y = 0; y < ref->h; y += B)
@@ -311,9 +336,9 @@ int ps_refine(const struct ps_cells * ref, const struct ps_cells * cur, const in
                 int by = dy + ((grad[1][0] * u + grad[1][1] * v) >> 8);
                 int x0 = MAX(x, 1), y0 = MAX(y, 1), x1 = MIN(x + B, ref->w - 2), y1 = MIN(y + B, ref->h - 2);
                 if (x0 + (bx >> 8) < 0 || y0 + (by >> 8) < 0 || x1 + (bx >> 8) > ref->w - 2 || y1 + (by >> 8) > ref->h - 2) continue;
-                lk_add(&s, ref, cur, x0, y0, x1, y1, bx, by, 2);
+                lk_add(&s, ref, cur, x0, y0, x1, y1, bx, by, 4);
             }
-        if (s.n < ref->w * ref->h / 6 || !lk_solve(&s, &dx, &dy, i == 2, &err)) return 0;
+        if (s.n < ref->w * ref->h / 24 || !lk_solve(&s, &dx, &dy, i == 1, &err)) return 0;
     }
     out->dx = dx * 2;
     out->dy = dy * 2;
@@ -321,7 +346,7 @@ int ps_refine(const struct ps_cells * ref, const struct ps_cells * cur, const in
     return 1;
 }
 
-int ps_register(const struct ps_cells * ref, const struct ps_cells * cur, struct ps_shift * out)
+int ps_register(const struct ps_cells * ref, const struct ps_cells * cur, int fine, struct ps_shift * out)
 {
     if (ref->w < 160 || ref->h < 160) return 0;
 
@@ -351,9 +376,8 @@ int ps_register(const struct ps_cells * ref, const struct ps_cells * cur, struct
     /* fine: sub-pixel */
     int dx = sx * 256, dy = sy * 256;
     int err = 0;
-    static const uint8_t steps[] = {4, 2, 2, 1};
-    for (int i = 0; i < 4; i++)
-        if (!lk_step(ref, cur, &dx, &dy, steps[i], i == 3, &err)) return 0;
+    for (int i = 0; i < 3; i++)
+        if (!lk_step(ref, cur, &dx, &dy, i == 2 && fine ? 1 : 4, i == 2, &err)) return 0;
 
     if (ABS(dx - sx * 256) > 384 || ABS(dy - sy * 256) > 384) return 0;
 

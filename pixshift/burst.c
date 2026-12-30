@@ -25,7 +25,7 @@
 #include "ps_tiles.h"
 #include "ps_hw.h"
 
-#define IDLE_MS       5000              /* start working after this long */
+#define IDLE_MS       2000              /* start working after this long */
 #define SAVED_MS      1500              /* everything on the card, and nothing new for this long */
 #define SAVE_LIMIT_MS 30000             /* no progress at all */
 #define MAX_JOBS      8

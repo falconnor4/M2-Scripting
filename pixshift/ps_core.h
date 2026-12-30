@@ -93,7 +93,8 @@ void ps_extract_cells_at(const struct ps_geom * g, const void * frame, int x0, i
 void ps_extract_cells(const struct ps_geom * g, const void * frame, int win, struct ps_cells * c);
 
 /* returns 1 = ok, 0 = could not be aligned (too far, or not enough detail) */
-int  ps_register(const struct ps_cells * ref, const struct ps_cells * cur, struct ps_shift * out);
+/* fine: slower; otherwise good enough for ps_refine to start from */
+int  ps_register(const struct ps_cells * ref, const struct ps_cells * cur, int fine, struct ps_shift * out);
 
 /* Improve an estimate, when the shift varies within the window (rotation): it is
  * out->dx,dy in the centre; grad[x/y][per cell to the right, down] in 1/65536 cells */

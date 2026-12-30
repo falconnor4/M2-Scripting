@@ -53,7 +53,7 @@ int main(void)
             struct ps_shift * m = &mot[k].s[w];
             ref[w].px = c0[w];
             ps_extract_cells(&g, frames[k], w, k ? &cur : &ref[w]);
-            if (k && !ps_register(&ref[w], &cur, m)) { printf("registration failed\n"); return 1; }
+            if (k && !ps_register(&ref[w], &cur, 1, m)) { printf("registration failed\n"); return 1; }
             if (abs(m->dx - d[k][0]) > 16 || abs(m->dy - d[k][1]) > 16) { printf("bad shift %d/%d: %d,%d expected %d,%d\n", k, w, m->dx, m->dy, d[k][0], d[k][1]); return 1; }
         }
     }

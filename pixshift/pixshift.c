@@ -200,7 +200,7 @@ void ps_progress(const char * what, int percent)
 static int measure(void * frame, struct ps_cells * ref, struct ps_cells * cur, int win, struct ps_motion * m)
 {
     ps_extract_cells(&P.g, CACHEABLE(frame), win, cur);
-    return ps_register(&ref[win], cur, &m->s[win]);
+    return ps_register(&ref[win], cur, 1, &m->s[win]);
 }
 
 static const char * collect(uint16_t * cells_mem)

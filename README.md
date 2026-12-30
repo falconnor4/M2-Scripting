@@ -25,7 +25,7 @@ nothing else you need.
 3. *Shoot > Pixel shift*: ON. This is remembered.
 4. Take a photo, in any photo mode, manual or automatic. Hold still until the
    beep.
-5. The top of the screen shows how many shots are still being saved. Five seconds
+5. The top of the screen shows how many shots are still being saved. Two seconds
    after the last one it starts fusing. The result is `PSH_0001.JPG` (and/or `.DNG`), next to your
    photos. **Half-press the shutter to interrupt it** at any time and shoot; it
    starts again later. MENU cancels.
@@ -58,7 +58,7 @@ Bursts not yet fused are forgotten when the camera is switched off, but *Combine
 last burst* finds the last one on the card.
 
 **Speed.** The burst should take a second or two. Fusing 6
-photos should take roughly 35 seconds for 18 MP and 1.5 minutes for 72 MP.
+photos should take roughly 30 seconds for 18 MP and 70 seconds for 72 MP.
 These are estimates from counted instructions, not measured on a camera; the
 message at the end shows the real times, with a + where Canon's hardware was used.
 

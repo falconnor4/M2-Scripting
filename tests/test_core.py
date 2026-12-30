@@ -202,7 +202,7 @@ def frames(scene, cfa, n, noise, dither, seed, skew=0):
     for k in range(1, n):
         for w in range(3):
             cur = cells_of(g, bufs[k], w); e = mot[k].s[w]
-            assert L.ps_register(C.byref(ref[w]), C.byref(cur), C.byref(e)), "registration failed %r" % (sh[k],)
+            assert L.ps_register(C.byref(ref[w]), C.byref(cur), 1, C.byref(e)), "registration failed %r" % (sh[k],)
             t = L.ps_window_row(C.byref(g), w) / FH - 0.5
             worst = max(worst, abs(e.dx / 256 - (sh[k][0] + sk[k][0] * t) / OS), abs(e.dy / 256 - (sh[k][1] + sk[k][1] * t) / OS))
         assert L.ps_motion_ok(C.byref(mot[k])), "good frame rejected"
@@ -262,7 +262,7 @@ def main():
     fg = Geom(FW, FH, FW // 8 * 14, 0, 0, FW, FH, RGGB)
     flat = [np.clip(rng.normal(6000, 10, (FH, FW)), 0, 16383).astype(np.uint16) for _ in range(2)]
     c = [cells_of(fg, C.create_string_buffer(pack(f)), 1) for f in flat]
-    assert not L.ps_register(C.byref(c[0]), C.byref(c[1]), C.byref(Shift())), "flat scene accepted"
+    assert not L.ps_register(C.byref(c[0]), C.byref(c[1]), 1, C.byref(Shift())), "flat scene accepted"
 
     # DNG
     path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(tmp, "t.dng")
