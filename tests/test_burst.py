@@ -27,4 +27,6 @@ if __name__ == "__main__":
     print("DNG %dx%d, black %s, white %s, flip %d: %.1f dB, reference is photo %d" % (img.shape[1], img.shape[0], raw.black_level_per_channel[0], raw.white_level, raw.sizes.flip, *best))
     assert best[0] > 34.5 and raw.sizes.flip == 6
     j = Image.open(d + "/PSH_0001.JPG"); j.load(); print("JPEG", j.size, "orientation", j.getexif().get(0x112)); assert j.size == img.shape[::-1] and j.getexif().get(0x112) == 6
+    a, b = (np.asarray(Image.open(d + "/PSH_000%d.JPG" % k)).astype(float) for k in (1, 8)); p = 10 * np.log10(65025 / np.mean((a - b) ** 2))
+    print("JPEG made of bands by the camera's hardware: %.1f dB from our own" % p); assert a.shape == b.shape and p > 34 and Image.open(d + "/PSH_0008.JPG").getexif().get(0x112) == 6
     print("burst test OK")

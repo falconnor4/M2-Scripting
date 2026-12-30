@@ -34,7 +34,7 @@ Try it on unimportant photos first.
 | Output size | 72 MP, or 18 MP, which takes about a third to half of the time |
 | File format | JPEG, DNG or both |
 | Save all shots | OFF (default): only the finished photo is kept. ON: also the shots it is made of |
-| Canon decoder | ON: raw photos are read with the camera's own hardware |
+| Camera hardware | ON: Canon's own hardware decodes the raw photos and encodes the JPEG. The screen is blank meanwhile, as LiveView needs the same hardware |
 
 **One press gives one photo.** The shots of a burst (CR2, and JPG if there are
 any) are deleted once the result is safely written. With *File format* on JPEG,
@@ -46,9 +46,9 @@ Bursts not yet fused are forgotten when the camera is switched off, but *Fuse
 last burst* finds the last one on the card.
 
 **Speed.** The burst should take a second or two. Fusing 6
-photos should take roughly 40 seconds for 18 MP and 1.5 to 2 minutes for 72 MP.
+photos should take roughly 35 seconds for 18 MP and 1.5 minutes for 72 MP.
 These are estimates from counted instructions, not measured on a camera; the
-message at the end shows the real times.
+message at the end shows the real times, with a + where Canon's hardware was used.
 
 Not used in movie mode, bulb, Handheld Night Scene, HDR Backlight Control, with
 exposures longer than 1 second, or together with ML's intervalometer or HDR
@@ -118,8 +118,8 @@ Focus pixels are not removed in this mode and may show up as faint dots.
   away anything finer.
 - Lens IS can be switched on and off, but no way to *position* it was found in
   the firmware, so real pixel shift by exact steps is not possible.
-- Canon's JPEG hardware is not used. Its entry points are known, but not yet the
-  data format it expects.
+- Canon's hardware is used through addresses found in firmware 1.0.3 for the EOS
+  M2. The module checks the code there first, and does without if it's different.
 - JPEGs have the module's own colours and tone curve, not Canon's picture styles.
 
 ### Build and test

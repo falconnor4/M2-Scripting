@@ -349,7 +349,7 @@ static void put_huff(struct ps_jpeg * j, int ac, int ch)
         }
 }
 
-void ps_jpeg_begin(struct ps_jpeg * j, int width, int height, int quality)
+static void put_start(struct ps_jpeg * j)
 {
     static const uint8_t jfif[] = {0xFF,0xD8, 0xFF,0xE0,0,16,'J','F','I','F',0,1,1,1,0,240,0,240,0,0};
     for (unsigned i = 0; i < sizeof(jfif); i++) put_byte(j, jfif[i]);
@@ -362,7 +362,11 @@ void ps_jpeg_begin(struct ps_jpeg * j, int width, int height, int quality)
         put_byte(j, j->orientation);
         for (int i = 0; i < 6; i++) put_byte(j, 0);
     }
+}
 
+void ps_jpeg_begin(struct ps_jpeg * j, int width, int height, int quality)
+{
+    put_start(j);
     int scale = quality < 50 ? 5000 / MAX(quality, 1) : 200 - MIN(quality, 100) * 2;
     for (int t = 0; t < 2; t++)
     {
@@ -560,4 +564,65 @@ void ps_jpeg_end(struct ps_jpeg * j)
         if (w >> 24 == 0xFF) put_byte(j, 0);
     }
     put_word(j, 0xFFD9);
+}
+
+/* ------------------------------------------------------------------ bands */
+
+int ps_jpeg_find_data(const uint8_t * p, int size, int width, int height, int * start, int * end)
+{
+    int i = 2, sof = 0;
+    if (size < 64 || p[0] != 0xFF || p[1] != 0xD8) return 0;
+    for (;;)
+    {
+        if (i + 20 > size || i > PS_JPEG_HEADER_MAX - 64 || p[i] != 0xFF) return 0;
+        int m = p[i + 1], len = p[i + 2] << 8 | p[i + 3];
+        if (m == 0xC0)
+        {
+            const uint8_t * s = p + i + 4;
+            if (len != 17 || s[0] != 8 || (s[1] << 8 | s[2]) != height || (s[3] << 8 | s[4]) != width) return 0;
+            if (s[5] != 3 || s[7] != 0x21 || s[10] != 0x11 || s[13] != 0x11) return 0;
+            sof = 1;
+        }
+        i += 2 + len;
+        if (m == 0xDA) break;
+    }
+    *start = i;
+
+    /* there may be something after the end */
+    for (int e = size - 2; sof && e > i && e > size - 256; e--)
+        if (p[e] == 0xFF && p[e + 1] == 0xD9) { *end = e; return 1; }
+    return 0;
+}
+
+int ps_jpeg_join_header(const uint8_t * p, int start, int width, int height, int band_height, int orientation, uint8_t * out)
+{
+    struct ps_jpeg j;
+    j.out = out;
+    j.orientation = orientation;
+    put_start(&j);
+    for (int i = 2, len; i < start; i += len)
+    {
+        int m = p[i + 1];
+        len = 2 + (p[i + 2] << 8 | p[i + 3]);
+        if (m >= 0xE0) continue;                /* we have our own */
+        if (m == 0xDA)
+        {
+            put_word(&j, 0xFFDD); put_word(&j, 4);
+            put_word(&j, (width / 16) * (band_height / 8));
+        }
+        uint8_t * q = j.out;
+        for (int k = 0; k < len; k++) put_byte(&j, p[i + k]);
+        if (m == 0xC0) { q[5] = height >> 8; q[6] = height; }
+    }
+    return j.out - out;
+}
+
+void ps_jpeg_uyvy(const uint8_t * y, const uint8_t * cb, const uint8_t * cr, int width, uint32_t * dst)
+{
+    const uint16_t * p = (const uint16_t *) y;
+    for (int n = width / 2; n > 0; n--)
+    {
+        uint32_t v = *p++;
+        *dst++ = (*cb++ | (v & 0xFF) << 8 | *cr++ << 16 | (v & 0xFF00) << 16) ^ 0x00800080;
+    }
 }

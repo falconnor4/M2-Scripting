@@ -208,6 +208,24 @@ int ps_hw_decode(const struct ps_cr2 * c, void * src, void * dst)
     return ok;
 }
 
+/* its JPEG encoder; shares hardware with LiveView */
+int hw_encode(const uint8_t *, int, int, uint8_t *);
+static int jhw, jhw_running, jhw_size, jhw_calls, jhw_fail_at, lv_paused;
+void PauseLiveView(void) { CHECK(lv && !lv_paused); lv = 0; lv_paused = 1; }
+int ResumeLiveView(void) { CHECK(lv_paused && !jhw_running); lv = 1; lv_paused = 0; return 1; }
+int ps_hw_jpeg_ready(void) { return jhw; }
+int ps_hw_jpeg_start(const void * yuv, int w, int h, void * out)
+{
+    CHECK(!jhw_running && !(w & 15) && !(h & 7) && !((uintptr_t) yuv & 63) && !((uintptr_t) out & 63));
+    if (lv) return 0;
+    jhw_running = 1; jhw_calls++;
+    jhw_size = jhw_calls == jhw_fail_at ? 0 : hw_encode(yuv, w, h, out);
+    memset((void *) yuv, 0x55, w * h * 2);     /* nobody may count on it afterwards */
+    if (jhw_size) memset((char *) out + jhw_size, 0xFF, 7), jhw_size += 7;
+    return 1;
+}
+int ps_hw_jpeg_finish(void) { CHECK(jhw_running); jhw_running = 0; return jhw_size; }
+
 /* ---- scenarios */
 static int count_files(void);
 static void run(const char * title, int srm, int shoot)
@@ -330,6 +348,15 @@ static void photo_tests(const char * dir)
     hw = HW_LAZY; ps_burst_hw = 1; ps_burst_fuse_now(); CHECK(SAME(6) && hw_calls == 3 && !ps_burst_hw); tidy("doesn't do anything");
     hw = HW_FAILS; ps_burst_hw = 1; ps_burst_fuse_now(); CHECK(SAME(7) && hw_calls == 4 && !ps_burst_hw); tidy("timeout");
     CHECK(!is_file("ML/SETTINGS/PSHIFT.HW")); hw = HW_GOOD; ps_burst_hw = 1;
+
+    /* hardware JPEG encoder */
+    chunk_size = 2700000; jhw = 1; ps_burst_fuse_now(); CHECK(jhw_calls == 1728 / 128 + 1 && lv && ps_burst_hw && is_file("B:/DCIM/100CANON/PSH_0008.JPG"));
+    CHECK(same("B:/DCIM/100CANON/PSH_0001.DNG", "B:/DCIM/100CANON/PSH_0008.DNG")); dump("B:/DCIM/100CANON/PSH_0008.JPG", dir); tidy("Canon encoder");
+    FIO_RemoveFile("B:/DCIM/100CANON/PSH_0007.DNG"); FIO_RemoveFile("B:/DCIM/100CANON/PSH_0008.DNG"); FIO_RemoveFile("B:/DCIM/100CANON/PSH_0006.DNG");
+    slots_shoot = 3; ps_burst_fuse_now(); CHECK(same("B:/DCIM/100CANON/PSH_0008.JPG", "B:/DCIM/100CANON/PSH_0009.JPG")); tidy("Canon encoder, frames on card"); slots_shoot = 8;
+    FIO_RemoveFile("B:/DCIM/100CANON/PSH_0009.JPG"); FIO_RemoveFile("B:/DCIM/100CANON/PSH_0009.DNG");
+    jhw_fail_at = jhw_calls + 5; ps_burst_fuse_now(); CHECK(same("B:/DCIM/100CANON/PSH_0001.JPG", "B:/DCIM/100CANON/PSH_0009.JPG") && !ps_burst_hw && lv); tidy("Canon encoder fails in the middle");
+    ps_burst_hw = 1; cancel_at = 50; ps_burst_fuse_now(); CHECK(!cancel_at && lv && !jhw_running && !is_file("B:/DCIM/100CANON/PSH_0010.JPG")); tidy("cancelled while encoding"); chunk_size = 2200000;
 
     /* only one photo in the end; camera refuses continuous drive; new photo while fusing the last one */
     clear_card(); shots = saved = 0; ps_burst_size = 0; ps_burst_frames = 3; ignore_drive = 1; ps_out_format = 0;

@@ -256,7 +256,7 @@ static int read_nothing(void * ctx, uint8_t * buf, int size)
 }
 
 /* If the camera ever hangs in there, it must not happen again: this file is still there after a restart */
-static int hw_tried = 0;
+static int hw_tried = 0, hw_reads;
 
 static int hw_allowed()
 {
@@ -319,7 +319,7 @@ static int decode(int num, const struct ps_cr2 * c, uint8_t * src, uint8_t * fra
         FIO_CloseFile(B.f);
         if (pos < size) return 0;
         int hw = hw_allowed();
-        if (hw && decode_hw(c, src, frame, mem, evict_mem)) return 1;
+        if (hw && decode_hw(c, src, frame, mem, evict_mem)) { hw_reads++; return 1; }
         struct ps_cr2_in in = { read_nothing, 0, CACHEABLE(src), c->size };
         ps_evict_cache(evict_mem);
         ok = ps_cr2_decode(c, &in, CACHEABLE(frame), mem, decode_progress);
@@ -453,6 +453,58 @@ static int load_strip(int y, int y_end, const void * evict_mem)
 
 /* ------------------------------------------------------------------ fusing */
 
+/* JPEG with the camera's hardware: one band is being encoded, while we work on the next one */
+#define BAND_LINES 128
+static struct
+{
+    uint8_t * yuv[2], * out[2];
+    int on, failed;                     /* on: use it for this picture */
+    int band, running;                  /* the one we work on; is the one before that being encoded? */
+    int W, H, orientation;
+} hj;
+
+static int hj_size(int W) { return ALIGN(BAND_LINES * W * 2 + 4096, 512) * 4; }
+
+static void hj_init(uint8_t * mem, int W, int H, int orientation)
+{
+    memset(&hj, 0, sizeof(hj));
+    for (int i = 0; i < 4; i++) (i & 1 ? hj.out : hj.yuv)[i / 2] = mem + hj_size(W) / 4 * i;
+    hj.on = mem != 0;
+    hj.W = W; hj.H = H; hj.orientation = orientation;
+}
+
+static int hj_lines(int band) { return MIN(BAND_LINES, hj.H - band * BAND_LINES); }
+
+/* start encoding band n, if there is one, and write the one before it */
+static int hj_next(struct ps_output * o, int n)
+{
+    int size = 0, start, end;
+    if (hj.running) size = ps_hw_jpeg_finish();
+    int had = hj.running;
+    hj.running = 0;
+    if (had && !size) return 0;
+    if (hj_lines(n) > 0)
+    {
+        if (!ps_hw_jpeg_start(hj.yuv[n & 1], hj.W, hj_lines(n), hj.out[n & 1])) return 0;
+        hj.running = 1;
+    }
+    if (!had) return 1;
+
+    const uint8_t * p = hj.out[(n - 1) & 1];
+    if (!ps_jpeg_find_data(p, size, hj.W, hj_lines(n - 1), &start, &end)) return 0;
+    if (n == 1) o->used = ps_jpeg_join_header(p, start, hj.W, hj.H, BAND_LINES, hj.orientation, o->buf);
+
+    /* most of it goes directly to the card, from an aligned address */
+    while (start < end && ((uintptr_t)(p + start) & 63)) o->buf[o->used++] = p[start++];
+    ps_out_flush(o);
+    int len = (end - start) & ~511;
+    if (o->ok && len && FIO_WriteFile(o->f, p + start, len) != len) o->ok = 0;
+    for (start += len; start < end; ) o->buf[o->used++] = p[start++];
+    o->buf[o->used++] = 0xFF;
+    o->buf[o->used++] = hj_lines(n) > 0 ? 0xD0 + ((n - 1) & 7) : 0xD9;
+    return 1;
+}
+
 static const char * render(int num, uint8_t * work, uint8_t * work2, int W, int H)
 {
     static struct ps_output dng, jpg;
@@ -496,9 +548,12 @@ static const char * render(int num, uint8_t * work, uint8_t * work2, int W, int 
         B.out.sharpen = ps_out_sharpen * 10;
         ps_color_init(&B.color, raw_info.color_matrix1, gain_r, gain_b, B.s.black, B.s.out_white);
         ps_color_init_codes(&B.color, B.s.offset, B.s.white - B.s.black + B.s.offset);
-        B.jpeg.out = jpg.buf;
-        B.jpeg.orientation = c->orientation;
-        ps_jpeg_begin(&B.jpeg, W, H, JPEG_QUALITY);
+        if (!hj.on)
+        {
+            B.jpeg.out = jpg.buf;
+            B.jpeg.orientation = c->orientation;
+            ps_jpeg_begin(&B.jpeg, W, H, JPEG_QUALITY);
+        }
     }
 
     pt_init_mem(&B.out, work);
@@ -535,23 +590,35 @@ static const char * render(int num, uint8_t * work, uint8_t * work2, int W, int 
                     ps_color_codes(&B.color, green + (Y + i) * W, green + (Y + i + 1) * W,
                         B.out.rb[0] + (Y + i) / 2 * (W / 2), B.out.rb[1] + (Y + i) / 2 * (W / 2), W,
                         planes + i * W, planes + (i + 1) * W, cb + i / 2 * W / 2, cr + i / 2 * W / 2);
-                ps_jpeg_blocks(&jpg, &B.jpeg, planes, W);
+                if (!hj.on) { ps_jpeg_blocks(&jpg, &B.jpeg, planes, W); continue; }
+
+                int line = y * S + Y;
+                uint32_t * dst = (uint32_t *) hj.yuv[hj.band & 1] + line % BAND_LINES * (W / 2);
+                for (int i = 0; i < 16; i++, dst += W / 2)
+                    ps_jpeg_uyvy(planes + i * W, cb + i / 2 * W / 2, cr + i / 2 * W / 2, W, dst);
+                line += 16;
+                if (line % BAND_LINES && line < H) continue;
+                msg = "";
+                if (!hj_next(&jpg, hj.band++) || (line == H && !hj_next(&jpg, hj.band))) { hj.failed = 1; goto end; }
             }
 
         msg = "Write error (card full?)";
         if ((want_dng && !dng.ok) || (want_jpeg && !jpg.ok)) goto end;
     }
 
-    if (want_jpeg)
+    if (want_jpeg && !hj.on)
     {
         ps_jpeg_flush(&jpg, &B.jpeg);
         ps_jpeg_end(&B.jpeg);
         ps_jpeg_flush(&jpg, &B.jpeg);
     }
     ps_out_flush(&dng);
+    ps_out_flush(&jpg);
     msg = (want_dng && !dng.ok) || (want_jpeg && !jpg.ok) ? "Write error (card full?)" : 0;
 
 end:
+    if (hj.running) ps_hw_jpeg_finish();
+    hj.running = 0;
     ps_out_close(&dng, !msg);
     ps_out_close(&jpg, !msg);
     return msg;
@@ -571,6 +638,7 @@ static const char * fuse(const struct job * job)
     int S = ps_burst_size ? 2 : 1;
 
     memset(&B, 0, sizeof(B));
+    hw_reads = 0;
     B.buf = fio_malloc(WRITE_SIZE);
     if (!B.buf) return "Not enough memory";
 
@@ -679,6 +747,12 @@ static const char * fuse(const struct job * job)
         B.place[k] = placed++;
     }
 
+    /* the 14-bit frame was larger than the 8-bit one that is there now, if any */
+    int use_hj = ps_out_format != 0 && ps_burst_hw && ps_hw_jpeg_ready();
+    uint8_t * hj_mem = first + ALIGN(B.frame_size, 512);
+    if (hj_mem + hj_size(s->g.width * S) > first + s->g.pitch * s->g.height) hj_mem = take(hj_size(s->g.width * S));
+    if (!use_hj) hj_mem = 0;
+
     int used = pt_prepare(s);
     if (used < 2) { msg = "Photos could not be aligned\n(blurred, or too different)"; goto end; }
 
@@ -686,7 +760,15 @@ static const char * fuse(const struct job * job)
     {
         /* all memory is free again */
         reset_memory();
+        hj_mem = use_hj ? take(hj_size(s->g.width * S)) : 0;
         take_slots(used);
+        if (!B.num_slots)
+        {
+            /* frames are more important */
+            reset_memory();
+            hj_mem = 0;
+            take_slots(used);
+        }
         FIO_CloseFile(B.spill);
         B.spill = FIO_OpenFile(spill_name, O_RDONLY | O_SYNC);
         if (!B.spill) { FIO_RemoveFile(spill_name); msg = "Error reading temporary file"; goto end; }
@@ -696,7 +778,14 @@ static const char * fuse(const struct job * job)
     int W = B.out.w * S, H = B.out.h * S;
     int t1 = get_ms_clock();
     int out_num = ps_next_number();
+    hj_init(hj_mem, W, H, B.cr2[s->ref].orientation);
     msg = render(out_num, work, work2, W, H);
+    if (hj.failed && !stop())
+    {
+        ps_burst_hw = 0;
+        hj_init(0, W, H, 0);
+        msg = render(out_num, work, work2, W, H);
+    }
     int t2 = get_ms_clock();
 
     if (!msg)
@@ -711,9 +800,10 @@ static const char * fuse(const struct job * job)
                 cr2_name(name, sizeof(name), DCIM_WRAP(job->first + i), "JPG");
                 if (is_file(name)) FIO_RemoveFile(name);
             }
-        NotifyBox(10000, "PSH_%04d: %dx%d, %d MP\n%d of %d photos, from %s%04d\nread %ds, fuse %ds",
+        /* +: with the camera's hardware */
+        NotifyBox(10000, "PSH_%04d: %dx%d, %d MP\n%d of %d photos, from %s%04d\nread%s %ds, fuse%s %ds",
             out_num, W, H, W / 100 * H / 10000, used, s->n, get_file_prefix(), num[0],
-            (t1 - t0) / 1000, (t2 - t1) / 1000);
+            hw_reads == s->n ? "+" : "", (t1 - t0) / 1000, hj.on ? "+" : "", (t2 - t1) / 1000);
     }
 
 end:
@@ -767,6 +857,10 @@ static void fuse_task()
         else NotifyBox(3000, "The last photo is not part of a raw burst");
     }
 
+    /* LiveView uses the same hardware as the JPEG encoder, and takes time, too */
+    int pause = num_jobs && lv && ps_out_format != 0 && ps_burst_hw && ps_hw_jpeg_ready();
+    if (pause) PauseLiveView();
+
     while (num_jobs)
     {
         struct job j = jobs[0];
@@ -787,6 +881,7 @@ static void fuse_task()
         if (ps_abort_req) break;
     }
 
+    if (pause) ResumeLiveView();
     manual = 0;
     ps_burst_fusing = 0;
     ps_running = 0;

@@ -42,6 +42,15 @@ void ps_jpeg_begin(struct ps_jpeg * j, int width, int height, int quality);
 void ps_jpeg_mcu(struct ps_jpeg * j, const uint8_t * y, const uint8_t * cb, const uint8_t * cr, int width);
 void ps_jpeg_end(struct ps_jpeg * j);
 
+/* A picture made of bands, each of them a complete 4:2:2 JPEG file from the camera's
+ * hardware, with the same tables. They are joined with restart markers.
+ * Where is the compressed data? Returns 0 if this is not what we expect */
+int ps_jpeg_find_data(const uint8_t * file, int size, int width, int height, int * start, int * end);
+/* Header for all bands, from the first one; returns its size, up to PS_JPEG_HEADER_MAX */
+int ps_jpeg_join_header(const uint8_t * file, int start, int width, int height, int band_height, int orientation, uint8_t * out);
+/* one row of pixels for the hardware; dst is only written, 32 bits at once */
+void ps_jpeg_uyvy(const uint8_t * y, const uint8_t * cb, const uint8_t * cr, int width, uint32_t * dst);
+
 /* Two rows of green (2x) and one of red and blue (1x) -> Y, Cb, Cr */
 void ps_color_rows(const struct ps_color * c, const uint16_t * g0, const uint16_t * g1,
                    const uint16_t * r, const uint16_t * b, int width,

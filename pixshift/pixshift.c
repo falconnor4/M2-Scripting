@@ -817,10 +817,10 @@ static struct menu_entry pixshift_menu[] =
                 .help = "Bursts that are waiting, or else the last photos on the card.",
             },
             {
-                .name = "Canon decoder",
+                .name = "Camera hardware",
                 .priv = &ps_burst_hw,
                 .max = 1,
-                .help = "Read raw photos with the camera's hardware (EOS M2 1.0.3 only). Faster.",
+                .help = "Decode raw and encode JPEG with Canon's hardware (EOS M2 1.0.3).",
                 .help2 = "Switches itself off if it doesn't work.",
             },
             {
