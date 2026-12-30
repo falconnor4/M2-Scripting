@@ -16,6 +16,7 @@
 #include <shoot.h>
 #include <lens.h>
 #include <beep.h>
+#include <powersave.h>
 #include <menu.h>
 #include <fileprefix.h>
 #include <string.h>
