@@ -4,7 +4,7 @@ import ctypes as C, numpy as np, os, sys, subprocess, tempfile, multiprocessing
 from PIL import Image
 here = os.path.dirname(os.path.abspath(__file__)); tmp = tempfile.mkdtemp()
 so = os.path.join(tmp, "t.so")
-subprocess.check_call(["gcc", "-O2", "-shared", "-fPIC", "-o", so] + [os.path.join(here, "../pixshift", f) for f in ("ps_core.c", "ps_tiles.c")])
+subprocess.check_call(["gcc", "-O2", "-fno-strict-aliasing", "-shared", "-fPIC", "-o", so] + os.environ.get("DEFS", "").split() + [os.path.join(here, "../pixshift", f) for f in ("ps_core.c", "ps_tiles.c")])
 L = C.CDLL(so)
 OS, W, H, B = 4, 1200, 880, 2048
 RGGB = 0x02010100
@@ -13,7 +13,7 @@ class Map(C.Structure): _fields_ = [("w", C.c_int), ("h", C.c_int), ("px", C.c_v
 class Warp(C.Structure): _fields_ = [("c", C.c_float * 6 * 2), ("windows", C.c_int), ("err", C.c_int)]
 I16 = C.c_int * 16
 class Set(C.Structure): _fields_ = [("g", Geom), ("black", C.c_int), ("white", C.c_int), ("out_white", C.c_int), ("n", C.c_int), ("ref", C.c_int), ("data", C.c_void_p * 16),
-    ("first", I16), ("lines", I16), ("map", Map * 16), ("warp", Warp * 16), ("usable", I16), ("sharp", I16), ("gain", I16)]
+    ("first", I16), ("lines", I16), ("map", Map * 16), ("warp", Warp * 16), ("usable", I16), ("sharp", I16), ("gain", I16), ("offset", C.c_int)]
 class Out(C.Structure): _fields_ = [(n, C.c_int) for n in "scale x0 y0 w h sharpen tile_w total rejected".split()] + [("raw", C.c_void_p), ("green", C.c_void_p), ("rb", C.c_void_p * 2)]
 
 def make_scene(rng, h, w):
@@ -60,7 +60,7 @@ def pack(img):
     p = img.reshape(H, -1, 8); bits = ((p[..., None] >> np.arange(13, -1, -1)) & 1).astype(np.uint8).reshape(H, -1)
     return np.packbits(bits, 1).reshape(H, -1, 2)[:, :, ::-1].tobytes()
 
-def fuse(frames, scale, raw=True, jpg=False):
+def fuse(frames, scale, raw=True, jpg=False, noise0=8):
     s = Set(); s.g = Geom(W, H, W // 8 * 14, 0, 0, W, H, RGGB); s.black = B; s.white = 15000; s.n = len(frames)
     keep = [C.create_string_buffer(pack(f)) for f in frames]; size = L.pt_map_size(C.byref(s.g))
     line = (C.c_int16 * (2 * W))(); mem = C.create_string_buffer(21 * 192 * 160 * 2)
@@ -68,15 +68,17 @@ def fuse(frames, scale, raw=True, jpg=False):
         s.data[k] = C.addressof(b); s.lines[k] = H
         m = C.create_string_buffer(size); keep += [m]; s.map[k].px = C.addressof(m)
         L.pt_make_map(C.byref(s.g), b, B, C.byref(s.map[k]), line); L.pt_align(C.byref(s), k, b, mem)
+    L.pt_set_levels(C.byref(s), B, 15000, int(noise0 + .5)); lut = C.create_string_buffer(4096); L.pt_make_codes(C.byref(s), lut)
+    for b in keep[:len(frames)]: L.pt_encode(C.byref(s.g), b, b, lut)
     n = L.pt_prepare(C.byref(s))
     o = Out(); L.pt_out_init(C.byref(s), C.byref(o), scale); w, h = o.w * scale, 16 * scale
     bufs = [np.zeros((h, w), np.uint16), np.zeros((h, w), np.uint16), np.zeros((h // 2, w // 2), np.uint16), np.zeros((h // 2, w // 2), np.uint16)]
     if raw: o.raw = bufs[0].ctypes.data
     if jpg: o.green = bufs[1].ctypes.data; o.rb[0] = bufs[2].ctypes.data; o.rb[1] = bufs[3].ctypes.data
-    tm = C.create_string_buffer(200000); L.pt_init_mem(tm); res = [[], [], [], []]
+    tm = C.create_string_buffer(8192); L.pt_init_mem(C.byref(o), tm); res = [[], [], [], []]
     for y in range(0, o.h, 16):
         L.pt_render_band(C.byref(s), C.byref(o), y, tm)
-        for i, q in enumerate(bufs): res[i].append(q.copy())
+        for i, q in enumerate(bufs): L.pt_decode_row(C.byref(s), C.c_void_p(q.ctypes.data), q.size); res[i].append(q.copy())
     s.keep = keep
     return s, o, n, [np.concatenate(r) for r in res]
 

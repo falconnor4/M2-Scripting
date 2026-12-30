@@ -24,7 +24,8 @@ static int run(int W, int H, int x1, int y1, int partial)
     static const int m[N][3] = {{0,0,0}, {700,-300,40}, {-5000,2600,-90}, {1111,9000,150}, {-130,-80,-20}};   /* shift; rotation in 1/65536 */
     struct ps_geom g = {W, H, W / 8 * 14, x1, y1, W, H, 0x02010100};
     struct pt_set s; memset(&s, 0, sizeof(s));
-    s.g = g; s.black = 2048; s.white = 15000; s.n = N;
+    s.g = g; s.n = N; pt_set_levels(&s, 2048, 15000, 8);
+    static uint8_t lut[PT_CODES]; pt_make_codes(&s, lut);
     int16_t * line = malloc(W * 4); uint16_t * al = malloc(PT_ALIGN_MEM); void * mem = malloc(PT_TILE_MEM); void * tmp[N * 2];
     for (int k = 0; k < N; k++)
     {
@@ -39,6 +40,8 @@ static int run(int W, int H, int x1, int y1, int partial)
         pt_make_map(&g, f, 2048, &s.map[k], line);
         pt_align(&s, k, f, al);
         if (!s.usable[k]) { printf("frame %d not aligned\n", k); return 0; }
+        if (k & 1) pt_encode(&g, f, f, lut);            /* in place, or not */
+        else { uint8_t * e = malloc(W * H); pt_encode(&g, f, e, lut); free(f); s.data[k] = tmp[k] = e; }
     }
     int used = pt_prepare(&s);
     printf("%dx%d: %d used, ref %d;", W, H, used, s.ref);
@@ -48,7 +51,7 @@ static int run(int W, int H, int x1, int y1, int partial)
     {
         int scale = pass ? 2 : 1;
         for (int k = 0; k < N; k++) s.usable[k] = pass != 1 || k == s.ref;
-        struct pt_out o; memset(&o, 0, sizeof(o)); pt_init_mem(mem); pt_out_init(&s, &o, scale); o.sharpen = 50;
+        struct pt_out o; memset(&o, 0, sizeof(o)); pt_out_init(&s, &o, scale); o.sharpen = 50; pt_init_mem(&o, mem);
         int band = o.w * scale * PT_TILE_H * scale; uint32_t sum = 0; int64_t err = 0;
         o.raw = malloc(band * 2); o.green = malloc(band * 2); o.rb[0] = malloc(band / 2); o.rb[1] = malloc(band / 2);
         for (int y = 0; y < o.h; y += PT_TILE_H)
@@ -57,13 +60,14 @@ static int run(int W, int H, int x1, int y1, int partial)
             for (int k = 0; k < N && partial; k++)      /* only the lines we asked for are there */
             {
                 int a, b; pt_line_range(&s, k, o.y0 + y, o.y0 + y + PT_TILE_H, &a, &b);
-                part[k] = malloc((b - a) * g.pitch); memcpy(part[k], (uint8_t *) tmp[k] + a * g.pitch, (b - a) * g.pitch);
+                part[k] = malloc((b - a) * W); memcpy(part[k], (uint8_t *) tmp[k] + a * W, (b - a) * W);
                 s.data[k] = part[k]; s.first[k] = a; s.lines[k] = b - a;
             }
             pt_render_band(&s, &o, y, mem);
             for (int k = 0; k < N && partial; k++) { free(part[k]); s.data[k] = tmp[k]; s.first[k] = 0; s.lines[k] = H; }
             for (int i = 0; i < band; i++) sum += (o.raw[i] >> 4) + (o.green[i] >> 4);
             for (int i = 0; i < band / 4; i++) sum += (o.rb[0][i] >> 4) + (o.rb[1][i] >> 4);
+            pt_decode_row(&s, o.raw, o.w * scale);
             for (int x = 0; x < o.w * scale; x += 7)
                 err += abs(o.raw[x] - scene((o.x0 + 100) * 256 + ((2 * x + 1) * 128 / scale - 128) - m[s.ref][0] + (o.y0 + y - H / 2) * m[s.ref][2] / 256,
                     (o.y0 + y + 100) * 256 + (128 / scale - 128) - m[s.ref][1] - (o.x0 + x / scale - W / 2) * m[s.ref][2] / 256));

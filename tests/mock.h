@@ -9,6 +9,7 @@
 #define COUNT(x) ((int)(sizeof(x) / sizeof((x)[0])))
 #define MIN(a,b) ((a) < (b) ? (a) : (b))
 #define MAX(a,b) ((a) > (b) ? (a) : (b))
+#define ABS(a) ((a) < 0 ? -(a) : (a))
 #define COERCE(x,lo,hi) MAX(MIN((x),(hi)),(lo))
 #define CACHEABLE(x) ((void *)(x))
 #define FONT_MED 0

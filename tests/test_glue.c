@@ -1,6 +1,7 @@
 /* Runs the real pixshift.c against a simulated camera: vsync, EDMAC, memory
  * suites, card, menus. Built by run_tests.sh (32-bit, as on the camera). */
 #include "../pixshift/pixshift.c"
+#include "../pixshift/ps_hw.h"
 #undef FILE
 #include <stdarg.h>
 
@@ -188,7 +189,27 @@ int menu_set_str_value_from_script(const char * m, const char * e, char * s, int
 }
 void menu_add(const char * n, struct menu_entry * e, int c) { (void) n; (void) e; (void) c; }
 
+/* ---- Canon's decoder */
+enum { HW_NONE, HW_GOOD, HW_WRONG, HW_LAZY, HW_FAILS };
+static int hw, hw_calls;
+int ps_hw_ready(void) { return hw != HW_NONE; }
+static const uint8_t * hw_src; static int hw_left;
+static int hw_read(void * ctx, uint8_t * p, int n) { (void) ctx; n = MIN(n, hw_left); memcpy(p, hw_src, n); hw_src += n; hw_left -= n; return n; }
+int ps_hw_decode(const struct ps_cr2 * c, void * src, void * dst)
+{
+    static uint8_t work[PS_CR2_WORK], buf[4096];
+    struct ps_cr2_in in = { hw_read, 0, buf, sizeof(buf) };
+    hw_calls++; hw_src = src; hw_left = c->size;
+    CHECK(((uintptr_t) src & 63) == 0 && ((uintptr_t) dst & 63) == 0 && is_file("ML/SETTINGS/PSHIFT.HW") == (hw_calls == 1));
+    if (hw == HW_FAILS) return 0;
+    if (hw == HW_LAZY) return 1;
+    int ok = ps_cr2_decode(c, &in, dst, work, 0);
+    if (hw == HW_WRONG) ((uint8_t *) dst)[c->width / 8 * 14 * 3 + 20] ^= 1;
+    return ok;
+}
+
 /* ---- scenarios */
+static int count_files(void);
 static void run(const char * title, int srm, int shoot)
 {
     static const int32_t cm[18] = {6602,10000, -841,10000, -939,10000, -4472,10000, 12458,10000, 2247,10000, -975,10000, 2039,10000, 6148,10000};
@@ -290,40 +311,58 @@ static void photo_tests(const char * dir)
     CHECK(shots == 1 && photos() == 1); tidy("switched off");
 
     /* one photo -> burst -> picture, without doing anything else; file numbers wrap around */
-    clear_card(); shots = saved = 0; ps_burst_mode = PS_BURST_AUTO;
+    clear_card(); shots = saved = 0; ps_burst_mode = PS_BURST_AUTO; ps_save_all = 1;
     shoot(); user_waits(30000);
-    CHECK(photos() >= 6 && photos() <= 7 && OUT(1, "DNG") && OUT(1, "JPG") && !OUT(2, "DNG")); tidy("one photo");
+    CHECK(photos() >= 6 && photos() <= 7 && OUT(1, "DNG") && OUT(1, "JPG") && !OUT(2, "DNG")); tidy("one photo, all shots saved");
     dump("B:/DCIM/100CANON/PSH_0001.DNG", dir); dump("B:/DCIM/100CANON/PSH_0001.JPG", dir);
 
-    /* the same photos again, with memory for a single frame, and this time while the menu is open */
+    /* the same photos again, with memory for a single frame, and this time while the menu is open.
+     * These were not taken just now, so they stay, no matter what the setting is */
+    ps_save_all = 0;
+    #define SAME(n) (same("B:/DCIM/100CANON/PSH_0001.DNG", "B:/DCIM/100CANON/PSH_000" #n ".DNG") && same("B:/DCIM/100CANON/PSH_0001.JPG", "B:/DCIM/100CANON/PSH_000" #n ".JPG"))
     slots_shoot = 1; menu_open = 1; ps_burst_fuse_now(); menu_open = 0;
-    CHECK(same("B:/DCIM/100CANON/PSH_0001.DNG", "B:/DCIM/100CANON/PSH_0002.DNG") && same("B:/DCIM/100CANON/PSH_0001.JPG", "B:/DCIM/100CANON/PSH_0002.JPG"));
-    tidy("again, one buffer, frames on card");
+    CHECK(SAME(2) && photos() >= 6); tidy("again, one buffer, frames on card");
+    slots_shoot = 3; ps_burst_fuse_now(); CHECK(SAME(3)); tidy("three buffers");
 
-    /* camera refuses continuous drive; new photo while fusing the last one; first photo kept only */
-    clear_card(); shots = saved = 0; ps_burst_size = 0; ps_burst_frames = 3; ignore_drive = 1; ps_burst_extra = 1; ps_out_format = 0;
+    /* hardware decoder: same result; if it doesn't work, we do without it, and only try once */
+    slots_shoot = 8; hw = HW_GOOD; ps_burst_fuse_now(); CHECK(SAME(4) && hw_calls >= 6 && ps_burst_hw); tidy("Canon decoder");
+    hw = HW_WRONG; hw_calls = 1; ps_burst_fuse_now(); CHECK(SAME(5) && hw_calls == 2 && !ps_burst_hw); tidy("wrong pixels");
+    hw = HW_LAZY; ps_burst_hw = 1; ps_burst_fuse_now(); CHECK(SAME(6) && hw_calls == 3 && !ps_burst_hw); tidy("doesn't do anything");
+    hw = HW_FAILS; ps_burst_hw = 1; ps_burst_fuse_now(); CHECK(SAME(7) && hw_calls == 4 && !ps_burst_hw); tidy("timeout");
+    CHECK(!is_file("ML/SETTINGS/PSHIFT.HW")); hw = HW_GOOD; ps_burst_hw = 1;
+
+    /* only one photo in the end; camera refuses continuous drive; new photo while fusing the last one */
+    clear_card(); shots = saved = 0; ps_burst_size = 0; ps_burst_frames = 3; ignore_drive = 1; ps_out_format = 0;
     shoot(); touch_at = 50; for (int i = 0; i < 600 && touch_at; i++) user_waits(50);
     CHECK(!touch_at && !OUT(1, "DNG") && photos() == 3 && ps_burst_waiting() == 1); tidy("interrupted");
     shoot(); user_waits(1000);
     CHECK(photos() == 6 && ps_burst_waiting() == 2);
     user_waits(30000);
-    CHECK(OUT(1, "DNG") && OUT(2, "DNG") && !OUT(3, "DNG") && photos() == 2 && ps_burst_waiting() == 0); tidy("two bursts, done later");
-    ignore_drive = 0; ps_burst_extra = 0;
+    CHECK(OUT(1, "DNG") && OUT(2, "DNG") && !OUT(3, "DNG") && photos() == 0 && count_files() == 2 && ps_burst_waiting() == 0); tidy("two bursts, done later");
+    ignore_drive = 0;
+    clear_card(); shots = saved = 0; ps_out_format = 1; shoot(); user_waits(30000);
+    CHECK(OUT(1, "JPG") && count_files() == 1); tidy("one press, one file");
+
+    /* fusing fails: nothing may be deleted */
+    clear_card(); shots = saved = 0; shoot(); while (photos() < 3) user_waits(50);
+    CHECK(!OUT(1, "JPG")); card_free = 100000; user_waits(30000);
+    CHECK(!OUT(1, "JPG") && photos() == 3 && count_files() == 3); tidy("card full, all shots still there"); card_free = 0x7fffffff;
 
     /* fuse on demand only; cancel */
     clear_card(); shots = saved = 0; ps_burst_mode = PS_BURST_MANUAL; ps_out_format = 1;
     shoot(); user_waits(30000);
     CHECK(!OUT(1, "JPG") && ps_burst_waiting() == 1);
-    cancel_at = 30; ps_burst_fuse_now(); CHECK(!cancel_at && !OUT(1, "JPG") && ps_burst_waiting() == 0); tidy("cancelled");
-    ps_burst_fuse_now(); CHECK(OUT(1, "JPG") && !OUT(1, "DNG")); tidy("last burst on card");
+    int before = photos();
+    cancel_at = 30; ps_burst_fuse_now(); CHECK(!cancel_at && !OUT(1, "JPG") && ps_burst_waiting() == 0 && photos() == before); tidy("cancelled");
+    ps_burst_fuse_now(); CHECK(OUT(1, "JPG") && !OUT(1, "DNG") && photos() == before); tidy("last burst on card");
 
     /* things that go wrong */
-    card_free = 1000000; ps_burst_fuse_now(); CHECK(!OUT(2, "JPG")); tidy("card full"); card_free = 0x7fffffff;
+    card_free = 100000; ps_burst_fuse_now(); CHECK(!OUT(2, "JPG")); tidy("card full"); card_free = 0x7fffffff;
     slots_shoot = 0; ps_burst_fuse_now(); CHECK(!OUT(2, "JPG")); tidy("no memory");
     slots_srm = 1; menu_video = 0; ps_burst_fuse_now(); CHECK(OUT(2, "JPG")); tidy("other kind of memory"); slots_shoot = 8;
-    struct mock_file * f = find("B:/DCIM/100CANON/IMG_0013.CR2");
-    for (int i = 1; i < 9 && !f; i++) { char n[60]; snprintf(n, sizeof(n), "B:/DCIM/100CANON/IMG_%04d.CR2", DCIM_WRAP(card.file_number - 1)); f = find(n); }
-    f->size /= 2; ps_burst_fuse_now(); CHECK(OUT(3, "JPG")); tidy("damaged photo in the middle");
+    char n[60]; snprintf(n, sizeof(n), "B:/DCIM/100CANON/IMG_%04d.CR2", DCIM_WRAP(card.file_number - 1));
+    struct mock_file * f = find(n);
+    f->size /= 2; ps_burst_fuse_now(); CHECK(OUT(3, "JPG") && ps_burst_hw); tidy("damaged photo in the middle");
     shoot(); while (saved < shots) msleep(50);
     clear_card(); ps_burst_fuse_now(); tidy("nothing to do");
     shots = saved = 0; pic_quality = 0x3010000; ps_burst_mode = PS_BURST_AUTO; shoot(); user_waits(20000);

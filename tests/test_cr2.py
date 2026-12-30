@@ -2,7 +2,7 @@
 """CR2 reader (ps_cr2.c) on synthetic files; another decoder (imagecodecs) confirms that the files are what we think."""
 import ctypes as C, numpy as np, os, struct, subprocess, sys, tempfile
 here = os.path.dirname(os.path.abspath(__file__)); tmp = tempfile.mkdtemp(); so = os.path.join(tmp, "c.so")
-subprocess.check_call(["gcc", "-O2", "-shared", "-fPIC", "-fsanitize=undefined", "-fno-sanitize-recover", "-o", so] + [os.path.join(here, "../pixshift", f) for f in ("ps_core.c", "ps_cr2.c")])
+subprocess.check_call(["gcc", "-O2", "-fno-strict-aliasing", "-shared", "-fPIC", "-fsanitize=undefined", "-fno-sanitize-recover", "-o", so] + [os.path.join(here, "../pixshift", f) for f in ("ps_core.c", "ps_cr2.c")])
 L = C.CDLL(so)
 
 def huff():     # category codes: short for small ones, all 15 lengths valid

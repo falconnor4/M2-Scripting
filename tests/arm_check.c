@@ -64,7 +64,7 @@ int main(void)
     ps_color_init(&color, matrix, 8000, 6000, 2048, 15000);
     jpeg.out = jbuf;
     ps_jpeg_begin(&jpeg, area.w * 2, area.h * 2, 95);
-    static int8_t py[16 * W * 2], cb[8 * W], cr[8 * W];
+    static uint32_t planes[16 * W * 3 / 4]; uint8_t * py = (uint8_t *) planes, * cb = py + 32 * W, * cr = cb + 8 * W;
     for (int y = 0; y < area.h * 2; y++)
     {
         if (y % (PS_BAND * PS_SCALE) == 0)
@@ -80,9 +80,7 @@ int main(void)
             ps_render_rb(&r, &jplan, 0, y / 2), ps_render_rb(&r, &jplan, 1, y / 2), w, py + i * w, py + (i + 1) * w, cb + i / 2 * w / 2, cr + i / 2 * w / 2);
         if (i == 14) for (int x = 0; x < w; x += 16)
         {
-            int16_t by[4][64], bb[64], br[64];
-            ps_jpeg_get_mcu(py, cb, cr, w, x, by, bb, br);
-            ps_jpeg_mcu(&jpeg, by, bb, br);
+            ps_jpeg_mcu(&jpeg, py + x, cb + x / 2, cr + x / 2, w);
             for (uint8_t * p = jbuf; p < jpeg.out; p++) jsum = jsum * 31 + *p;
             jpeg.out = jbuf;
         }

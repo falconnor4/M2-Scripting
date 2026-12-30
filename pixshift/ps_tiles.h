@@ -32,7 +32,7 @@ struct pt_set
     int black, white;
     int out_white;                      /* white level of the result */
     int n, ref;
-    const void * data[PT_MAX_FRAMES];
+    const void * data[PT_MAX_FRAMES];   /* 8-bit frames */
     int first[PT_MAX_FRAMES];           /* first sensor line in memory ... */
     int lines[PT_MAX_FRAMES];           /* ... and how many */
     struct pt_map map[PT_MAX_FRAMES];
@@ -40,6 +40,7 @@ struct pt_set
     int usable[PT_MAX_FRAMES];
     int sharp[PT_MAX_FRAMES];
     int gain[PT_MAX_FRAMES];            /* Q12, to match brightness of the reference */
+    int offset;                         /* of codes, see pt_encode */
 };
 
 int  pt_map_size(const struct ps_geom * g);                 /* bytes */
@@ -51,6 +52,14 @@ void pt_make_map(const struct ps_geom * g, const void * frame, int black, struct
 int  pt_align(struct pt_set * s, int k, const void * frame, uint16_t * mem);
 /* When done: choose the reference, match brightness. Returns number of usable frames. */
 int  pt_prepare(struct pt_set * s);
+
+/* For fusion, frames are converted to 8 bits per pixel (without padding; src == dst is allowed) */
+#define PT_CODES 4096
+void pt_set_levels(struct pt_set * s, int black, int white, int noise /* standard deviation */);
+void pt_make_codes(const struct pt_set * s, uint8_t * lut);
+void pt_encode(const struct ps_geom * g, const void * src, uint8_t * dst, const uint8_t * lut);
+/* output of pt_render_band (code * 64) -> 14-bit levels */
+void pt_decode_row(const struct pt_set * s, uint16_t * row, int n);
 
 /* where is pixel (x,y) of the reference to be found in frame k? displacement in 1/256 px */
 void pt_displacement(const struct pt_set * s, int x, int y, int (*d)[2]);
@@ -64,15 +73,16 @@ struct pt_out
     int sharpen;                        /* for JPEG, percent */
     int tile_w;
     int total, rejected;                /* how many tiles were skipped because something had moved */
-    uint16_t * raw;                     /* PT_TILE_H * scale rows of w * scale pixels, or 0 */
+    uint16_t * raw;                     /* PT_TILE_H * scale rows of w * scale pixels, or 0; codes * 64 */
     uint16_t * green;                   /* same */
     uint16_t * rb[2];                   /* half of that in both directions */
 };
 
 void pt_out_init(const struct pt_set * s, struct pt_out * o, int scale);
-#define PT_TILE_MEM (PT_MAX_FRAMES * (PT_TILE_MAX + 24) * (PT_TILE_H + 8) * 2 + 4096 * 2 + 1024)
+#define PT_TILE_MEM 8192
 /* render lines y ... y + PT_TILE_H - 1 (sensor lines, relative to y0) */
 void pt_render_band(const struct pt_set * s, struct pt_out * o, int y, void * mem);
-void pt_init_mem(void * mem);
+/* after pt_out_init */
+void pt_init_mem(const struct pt_out * o, void * mem);
 
 #endif

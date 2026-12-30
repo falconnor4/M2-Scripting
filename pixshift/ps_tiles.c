@@ -2,8 +2,8 @@
  *
  * Same idea as ps_core.c: where all frames differ by a plain shift, filters
  * repeat with the Bayer pattern. Handheld, that is only true for small tiles, so
- * filters are solved for each tile, and that has to be quick: integers only,
- * covariance from a table, and no divisions except for the pivots. */
+ * filters are solved for each tile, and that has to be quick: 32-bit integers
+ * only, covariance from a table, and a single division. */
 
 #include "ps_tiles.h"
 
@@ -371,159 +371,273 @@ int pt_prepare(struct pt_set * s)
     return n;
 }
 
-/* --------------------------------------------------------------- planning */
+/* ------------------------------------------------------- 8-bit frames */
 
-#define TAPS      PS_MAX_TAPS
-#define COV_SHIFT 8                     /* 1/256 px squared */
-#define COV_SIZE  4096
-#define Q24       (1 << 24)
-#define MARGIN    4
+/* Once aligned, frames are kept as code = scale * sqrt(level + offset), 8 bits.
+ * Shot noise grows with the square root of brightness, so the steps are always
+ * about a third of the noise. All frames fit in memory, the filters can
+ * read them directly, and noise is the same everywhere. */
 
-/* memory layout: covariance table, line accumulator, then tiles */
-void pt_init_mem(void * mem)
+void pt_set_levels(struct pt_set * s, int black, int white, int noise)
 {
-    uint16_t * cov = mem;               /* Q16 */
-    for (int i = 0; i < COV_SIZE; i++)
+    s->black = black;
+    s->white = s->out_white = white;
+    /* enough room below black for noise, or else dark areas would get brighter */
+    s->offset = COERCE(noise * 4, 64, 1024);
+}
+
+static int code_scale(const struct pt_set * s)          /* Q8 */
+{
+    return 255 * 256 * 16 / iroot((s->white - s->black + s->offset) * 256);
+}
+
+void pt_make_codes(const struct pt_set * s, uint8_t * lut)
+{
+    int scale = code_scale(s);
+    for (int i = 0; i < PT_CODES; i++)
     {
-        float r2 = ((float) i + 0.5f) * (float)(1 << COV_SHIFT) * (1.0f / 65536.0f);
-        cov[i] = (int)(65535.0f / (1.0f + 0.7f * r2));
+        int v = i * 4 + 2 - s->black + s->offset;
+        lut[i] = v <= 0 ? 0 : MIN((iroot(v * 256) * scale + 2048) >> 12, 255);
     }
 }
 
-static inline int32_t cov_at(const uint16_t * cov, int dx, int dy)
+void pt_encode(const struct ps_geom * g, const void * src, uint8_t * dst, const uint8_t * lut)
 {
-    uint32_t i = (uint32_t)(dx * dx + dy * dy) >> COV_SHIFT;
-    return cov[MIN(i, COV_SIZE - 1)] << 8;
+    /* never writes ahead of what it reads, so src == dst is fine */
+    const uint16_t * p = src;
+    uint32_t * o = (uint32_t *) dst;
+    #define CODE(v) lut[(v) & 0xFFF]
+    for (int n = g->width / 8 * g->height; n > 0; n--, p += 7, o += 2)
+    {
+        uint32_t a = (uint32_t) p[0] << 16 | p[1], b = (uint32_t) p[2] << 16 | p[3], c = (uint32_t) p[4] << 16 | p[5], d = p[6];
+        uint32_t v = lut[a >> 20];
+        v |= CODE(a >> 6) << 8;
+        v |= CODE(a << 8 | b >> 24) << 16;
+        v |= (uint32_t) CODE(b >> 10) << 24;
+        uint32_t w = CODE(b << 4 | c >> 28);
+        w |= CODE(c >> 14) << 8;
+        w |= CODE(c) << 16;
+        w |= (uint32_t) CODE(d >> 2) << 24;
+        o[0] = v; o[1] = w;
+    }
 }
 
-struct near { int frame, di, dj, dx, dy; uint32_t d2; };
-struct tap { const int16_t * p; int w; };
-struct filter { struct tap t[TAPS]; int offset; };       /* output = (offset + sum of p * w) / 8192 */
+void pt_decode_row(const struct pt_set * s, uint16_t * row, int n)
+{
+    /* row = code * 64; level = (code / scale)^2 - offset; small enough for fast 16-bit multiplications */
+    int scale = code_scale(s), add = s->black - s->offset;
+    int16_t m = (int)(4294967296.0f / ((float) scale * (float) scale) + 0.5f);      /* 2^32 / scale^2 */
+    for (; n > 0; n--)
+    {
+        int16_t v = *row;
+        int16_t sq = (v * v) >> 13;
+        int l = ((sq * m + (1 << 14)) >> 15) + add;
+        if ((uint32_t) l > 16383) l = l < 0 ? 0 : 16383;
+        *row++ = l;
+    }
+}
 
-static inline int32_t mul24(int32_t a, int32_t b) { return ((int64_t) a * b) >> 24; }
+/* --------------------------------------------------------------- planning */
+
+#define TAPS      6
+#define MARGIN    4
+#define COV_SIZE  1024                  /* vs. squared distance, up to 4 px */
+#define COV(d2)   MIN((uint32_t)(d2) >> 10, COV_SIZE - 1)
+#define Q14       (1 << 14)
 
 struct tile
 {
     int n;                              /* frames that take part */
     int sx[PT_MAX_FRAMES], sy[PT_MAX_FRAMES];   /* remaining shift, 0 ... 2 px */
-    int16_t * px[PT_MAX_FRAMES];        /* -> first pixel of the tile */
-    int gain[PT_MAX_FRAMES];            /* Q12 */
-    int black, stride;
+    const uint8_t * px[PT_MAX_FRAMES];  /* -> first pixel of the tile */
+    int gain[PT_MAX_FRAMES];            /* Q12, for codes */
+    int stride;
 };
 
-/* like plan_pixel in ps_core.c */
-static void plan(const uint16_t * cov, const struct tile * t, int cfa, int c, int u, int v, int e, int sharpen, struct filter * f)
+struct filter { const uint8_t * p[TAPS]; int32_t w[TAPS / 2]; };       /* weights: two in each word */
+struct near { int d2, dx, dy, id; };    /* id: frame, row + 8, column + 8 */
+
+/* covariance tables, filters */
+struct mem
+{
+    int16_t cov[COV_SIZE], sharp[COV_SIZE];
+    uint16_t recip[64];
+    struct filter f[40];                /* 16 raw, 16 green, 8 red and blue */
+};
+typedef char check_mem[sizeof(struct mem) <= PT_TILE_MEM ? 1 : -1];
+
+static float cov(float r2) { return 16384.0f / (1.0f + 0.7f * r2); }
+
+void pt_init_mem(const struct pt_out * o, void * mem)
+{
+    struct mem * m = mem;
+    float e = 1.0f / (float) o->scale, s = (float) o->sharpen * 0.01f;
+    for (int i = 0; i < COV_SIZE; i++)
+    {
+        /* Sharpening: minus the average of 4 pixels around it. This depends on
+         * the direction too, but hardly: use what's between straight and diagonal */
+        float r2 = ((float) i + 0.5f) / 64.0f, c = cov(r2);
+        float d2 = r2 + e * e, w = 2.0f * 0.7f * e / (1.0f + 0.7f * d2);
+        float x = w * w * r2;           /* mean of 1/(1+t), t = +-w*r*cos, +-w*r*sin */
+        float mean = 0.5f * cov(d2) * (1.0f / (1.0f - x * 0.853f) + 1.0f / (1.0f - x * 0.147f));
+        m->cov[i] = (int)(c + 0.5f);
+        c += s * (c - mean);
+        m->sharp[i] = (int)(c + (c < 0 ? -0.5f : 0.5f));
+    }
+    for (int i = 0; i < 64; i++) m->recip[i] = (128 << 15) / (2 * i + 129);
+}
+
+/* 2^27 / v; v = 2^8 ... 2^15 */
+static inline int32_t recip(const uint16_t * table, uint32_t v)
+{
+    int n = __builtin_clz(v) - 16;
+    v <<= n;                                            /* 2^15 ... 2^16 */
+    uint32_t r = table[(v >> 9) - 64];                  /* 2^30 / v, first guess */
+    r = (r * (0x8000 - ((v * r) >> 16))) >> 14;
+    return n >= 3 ? r << (n - 3) : r >> (3 - n);
+}
+
+/* Best linear prediction (kriging) from the nearest samples, given how similar
+ * pixels are at some distance; like plan_pixel in ps_core.c, but in 32 bits. */
+static void plan(const struct mem * m, const struct tile * t, int cfa, int c, int u, int v, const int16_t * target, struct filter * f)
 {
     struct near q[TAPS];
     int nb = 0;
-    int per_frame = t->n >= 8 ? 0 : 1;  /* a few frames: more than the nearest sample of each */
-    for (int k = 0; k < t->n; k++)
-        for (int p = 0; p < 4; p++)
+    int cand = t->n >= 9 ? 1 : t->n >= 4 ? 2 : 4;
+    for (int p = 0; p < 4; p++)
+    {
+        if (((cfa >> (p * 8)) & 0xFF) != c) continue;
+        int px = p & 1, py = p >> 1, uu = u - px * PS_ONE, vv = v - py * PS_ONE;
+        for (int k = 0; k < t->n; k++)
         {
-            if (((cfa >> (p * 8)) & 0xFF) != c) continue;
-            int px = p & 1, py = p >> 1;
-            int pu = u + t->sx[k] - px * PS_ONE, pv = v + t->sy[k] - py * PS_ONE;
+            int pu = uu + t->sx[k], pv = vv + t->sy[k];
             int i0 = (pu + PS_ONE) >> 9, j0 = (pv + PS_ONE) >> 9;
-            int i1 = i0 * 2 * PS_ONE > pu ? i0 - 1 : i0 + 1;
-            int j1 = j0 * 2 * PS_ONE > pv ? j0 - 1 : j0 + 1;
-            for (int z = 0; z < (per_frame ? 4 : 1); z++)
+            int dx = i0 * 2 * PS_ONE - pu, dy = j0 * 2 * PS_ONE - pv;
+            /* nearest one, then the next in the direction where that is closer */
+            int first = ABS(dx) >= ABS(dy) ? 1 : 2;
+            for (int z = 0; z < cand; z++)
             {
-                int di = z & 1 ? i1 : i0, dj = z & 2 ? j1 : j0;
-                int dx = di * 2 * PS_ONE - pu, dy = dj * 2 * PS_ONE - pv;
-                uint32_t d2 = dx * dx + dy * dy;
-                int i = nb;
-                if (nb == TAPS) { if (d2 >= q[TAPS-1].d2) continue; i = TAPS - 1; }
+                int which = z == 1 ? first : z == 2 ? 3 - first : z;
+                int di = i0, dj = j0, x = dx, y = dy;
+                if (which & 1) { if (dx > 0) { di--; x -= 512; } else { di++; x += 512; } }
+                if (which & 2) { if (dy > 0) { dj--; y -= 512; } else { dj++; y += 512; } }
+                int d2 = x * x + y * y, i = nb;
+                if (nb == TAPS) { if (d2 >= q[TAPS-1].d2) break; i = TAPS - 1; }
                 else nb++;
                 for (; i > 0 && q[i-1].d2 > d2; i--) q[i] = q[i-1];
-                q[i] = (struct near) {k, di * 2 + px, dj * 2 + py, dx, dy, d2};
+                q[i].d2 = d2; q[i].dx = x; q[i].dy = y;
+                q[i].id = k << 8 | (dj * 2 + py + 8) << 4 | (di * 2 + px + 8);
             }
         }
+    }
 
-    /* K = L D L', packed; two right hand sides: covariance to the target, and ones */
-    int32_t L[TAPS][TAPS], U[TAPS][TAPS], inv[TAPS], a[TAPS], b[TAPS];
+    /* K = L D L'; two right hand sides: covariance to the target, and ones.
+     * K, L, D: Q14, solutions: Q12 */
+    int32_t L[TAPS][TAPS], U[TAPS], inv[TAPS], a[TAPS], b[TAPS], w[TAPS];
     for (int j = 0; j < nb; j++)
     {
         int x = q[j].dx, y = q[j].dy;
-        for (int i = 0; i <= j; i++)
+        int32_t s, sa = target[COV(q[j].d2)] << 12, sb = Q14 << 12;
+        for (int i = 0; i < j; i++)
         {
-            int64_t s = (int64_t)(i == j ? Q24 + Q24 / 100 * 3 : cov_at(cov, x - q[i].dx, y - q[i].dy)) << 24;
-            for (int k = 0; k < i; k++) s -= (int64_t) U[j][k] * L[i][k];
-            U[j][i] = s >> 24;
-            if (i < j) L[j][i] = mul24(U[j][i], inv[i]);
+            int dx = x - q[i].dx, dy = y - q[i].dy;
+            s = m->cov[COV(dx * dx + dy * dy)] << 14;
+            for (int k = 0; k < i; k++) s -= U[k] * L[i][k];
+            U[i] = s >> 14;
         }
-        inv[j] = (int32_t)(281474976710656.0f / (float) U[j][j]);     /* 2^48 */
-
-        int32_t f = cov_at(cov, x, y);
-        if (sharpen)
+        s = (Q14 + Q14 / 100 * 3) << 14;
+        for (int i = 0; i < j; i++)
         {
-            int32_t m = cov_at(cov, x - e, y) + cov_at(cov, x + e, y) + cov_at(cov, x, y - e) + cov_at(cov, x, y + e);
-            f += (f - m / 4) / 100 * sharpen;
+            int32_t l = (U[i] * inv[i]) >> 13;
+            s -= U[i] * l;
+            sa -= l * a[i]; sb -= l * b[i];
+            L[j][i] = l;
         }
-        int64_t sa = (int64_t) f << 24, sb = (int64_t) Q24 << 24;
-        for (int k = 0; k < j; k++) { sa -= (int64_t) L[j][k] * a[k]; sb -= (int64_t) L[j][k] * b[k]; }
-        a[j] = sa >> 24; b[j] = sb >> 24;
-    }
-    for (int j = nb - 1; j >= 0; j--)
-    {
-        int64_t sa = (int64_t) a[j] * inv[j], sb = (int64_t) b[j] * inv[j];
-        for (int k = j + 1; k < nb; k++) { sa -= (int64_t) L[k][j] * a[k]; sb -= (int64_t) L[k][j] * b[k]; }
-        a[j] = sa >> 24; b[j] = sb >> 24;
+        inv[j] = recip(m->recip, MAX(s >> 14, 256));    /* Q13 */
+        a[j] = sa >> 14; b[j] = sb >> 14;
     }
     int32_t ta = 0, tb = 0;
-    for (int i = 0; i < nb; i++) { ta += a[i]; tb += b[i]; }
-    int32_t lam = (int32_t)((float)(Q24 - ta) / (float) tb * (float) Q24);
-
-    struct tap * out = f->t;
-    int sum = 0;
+    for (int j = nb - 1; j >= 0; j--)
+    {
+        int32_t sa = a[j] * (inv[j] >> 2), sb = b[j] * (inv[j] >> 2);       /* Q23 */
+        sa *= 8; sb *= 8;                                                   /* Q26 */
+        for (int k = j + 1; k < nb; k++) { sa -= L[k][j] * a[k]; sb -= L[k][j] * b[k]; }
+        ta += a[j] = sa >> 14;
+        tb += b[j] = sb >> 14;
+    }
+    int32_t lam = ((4096 - ta) * 4096) / tb, sum = 0;                       /* Q12 */
+    for (int i = 0; i < nb; i++) sum += w[i] = (a[i] * 2 + ((b[i] * lam) >> 11));   /* Q13 */
+    w[0] += 8192 - sum;
     for (int i = 0; i < TAPS; i++)
     {
-        const struct near * z = &q[i < nb ? i : 0];
-        out[i].p = t->px[z->frame] + z->dj * t->stride + z->di;
-        out[i].w = i < nb ? (a[i] + mul24(b[i], lam) + (1 << 10)) >> 11 : 0;
-        sum += out[i].w;
+        int id = q[i < nb ? i : 0].id, k = id >> 8;
+        int g = i < nb ? (w[i] * t->gain[k] + 2048) >> 12 : 0;
+        f->p[i] = t->px[k] + ((id >> 4 & 15) - 8) * t->stride + (id & 15) - 8;
+        if (i & 1) f->w[i >> 1] |= (uint32_t) g << 16;
+        else f->w[i >> 1] = g & 0xFFFF;
     }
-    out[0].w += 8192 - sum;
-
-    /* brightness of each frame; black level must stay where it is */
-    sum = 0;
-    for (int i = 0; i < nb; i++)
-    {
-        out[i].w = (out[i].w * t->gain[q[i].frame] + 2048) >> 12;
-        sum += out[i].w;
-    }
-    f->offset = 4096 + (8192 - sum) * t->black;
 }
 
 /* -------------------------------------------------------------- rendering */
 
-static void fir(int32_t * acc, const struct filter * f, int off, int n, uint16_t * out, int stride)
-{
-    int32_t offset = f->offset;
-    for (int i = 0; i < TAPS; i += 4)
-    {
-        const struct tap * t = f->t + i;
-        const int16_t * a = t[0].p + off, * b = t[1].p + off, * c = t[2].p + off, * d = t[3].p + off;
-        int wa = t[0].w, wb = t[1].w, wc = t[2].w, wd = t[3].w, x = n;
-        if (i == 0)
-        {
-            int32_t * p = acc;
-            do { *p++ = *a * wa + *b * wb + *c * wc + *d * wd; a += 2; b += 2; c += 2; d += 2; } while (--x);
-        }
-        else
-        {
-            const int32_t * p = acc;
-            do
-            {
-                int32_t v = (*p++ + offset + *a * wa + *b * wb + *c * wc + *d * wd) >> 13;
-                a += 2; b += 2; c += 2; d += 2;
-                if ((uint32_t) v > 16383) v = v < 0 ? 0 : 16383;
-                *out = v;
-                out += stride;
-            }
-            while (--x);
-        }
-    }
+/* Every second byte; result = code * 64. This is the innermost loop of it all. */
+#if defined(__arm__) && !defined(__thumb__)
+/* Loads are followed by something else, otherwise the CPU has to wait for them.
+ * r3-r8: samples, r9-r11: weights (two in each), ip: count, lr: output */
+#define FIR(stride) \
+static __attribute__((naked, noinline)) void fir_##stride(const struct filter * f, int off, int n, uint16_t * out) \
+{ \
+    asm("push   {r4-r11, lr}\n" \
+        "mov    lr, r3\n" \
+        "mov    ip, r2\n" \
+        "ldm    r0, {r3-r11}\n" \
+        "add    r3, r3, r1\n" \
+        "add    r4, r4, r1\n" \
+        "add    r5, r5, r1\n" \
+        "add    r6, r6, r1\n" \
+        "add    r7, r7, r1\n" \
+        "add    r8, r8, r1\n" \
+        "1:\n" \
+        "ldrb   r0, [r3], #2\n" \
+        "ldrb   r1, [r4], #2\n" \
+        "mov    r2, #64\n" \
+        "smlabb r2, r0, r9, r2\n" \
+        "ldrb   r0, [r5], #2\n" \
+        "smlabt r2, r1, r9, r2\n" \
+        "ldrb   r1, [r6], #2\n" \
+        "smlabb r2, r0, r10, r2\n" \
+        "ldrb   r0, [r7], #2\n" \
+        "smlabt r2, r1, r10, r2\n" \
+        "ldrb   r1, [r8], #2\n" \
+        "smlabb r2, r0, r11, r2\n" \
+        "sub    ip, ip, #1\n" \
+        "smlabt r2, r1, r11, r2\n" \
+        "cmp    r2, #0x200000\n"               /* 16384 << 7 */ \
+        "mvncs  r2, r2, asr #31\n"             /* below 0: 0, too large: -1 */ \
+        "movcs  r2, r2, lsr #11\n" \
+        "mov    r2, r2, lsr #7\n" \
+        "strh   r2, [lr], #2*" #stride "\n" \
+        "cmp    ip, #0\n" \
+        "bne    1b\n" \
+        "pop    {r4-r11, pc}\n"); \
 }
+typedef char check_filter[sizeof(struct filter) == 36 ? 1 : -1];
+#else
+#define FIR(stride) \
+static void fir_##stride(const struct filter * f, int off, int n, uint16_t * out) \
+{ \
+    for (int x = 0; x < n; x++) \
+    { \
+        int32_t v = 64; \
+        for (int i = 0; i < TAPS; i++) v += f->p[i][off + 2 * x] * (i & 1 ? f->w[i >> 1] >> 16 : (int16_t) f->w[i >> 1]); \
+        if ((uint32_t) v >= 1 << 21) v = v < 0 ? 0 : (1 << 21) - 1; \
+        out[x * stride] = v >> 7; \
+    } \
+}
+#endif
+FIR(1)
+FIR(2)
+FIR(4)
 
 void pt_out_init(const struct pt_set * s, struct pt_out * o, int scale)
 {
@@ -534,7 +648,8 @@ void pt_out_init(const struct pt_set * s, struct pt_out * o, int scale)
     o->w = (s->g.x2 - MARGIN - o->x0) & ~15;
     o->h = (s->g.y2 - MARGIN - o->y0) & ~15;
 
-    /* The shift may vary by 0.16 px within a tile, i.e. be wrong by 0.08 px */
+    /* The shift may vary by 0.35 px within a tile, i.e. be wrong by 0.17 px in its corners;
+     * narrower ones are slower, and hardly better */
     int worst = 0;
     for (int i = 0; i <= 4; i++)
         for (int j = 0; j <= 4; j++)
@@ -547,85 +662,111 @@ void pt_out_init(const struct pt_set * s, struct pt_out * o, int scale)
                 if (s->usable[k]) worst = MAX(worst, MAX(ABS(a[k][0] - b[k][0]), ABS(a[k][1] - b[k][1])));
         }
     o->tile_w = PT_TILE_MAX;
-    while (o->tile_w > 16 && worst * o->tile_w > 41 * 256) o->tile_w >>= 1;
+    while (o->tile_w > 16 && worst * o->tile_w > 90 * 256) o->tile_w >>= 1;
 }
 
 /* Sums over blocks of 4x4 Bayer cells, at a shift of 0 ... 1 cells (interpolated).
  * Inner cells count fully, wherever the shift is; this keeps errors from fine detail small. */
 #define BLK (PT_TILE_H / 8)
-static void block_sums(const int16_t * p, int stride, int w, int sx, int sy, int sum[BLK][PT_TILE_MAX / 8], int * lo, int * hi)
+#define COLS (PT_TILE_MAX / 8)
+static void block_sums(const uint8_t * p, int stride, int w, int sx, int sy, int sum[BLK][COLS])
 {
     int fx = sx >> 5, fy = sy >> 5;                     /* 1/16 cells */
-    for (int j = 0; j < BLK; j++) for (int i = 0; i < w / 8; i++) sum[j][i] = 0;
-    for (int y = 0; y <= PT_TILE_H / 2; y++)
+    int before[BLK] = {0}, part[BLK] = {0};
+    for (int i = 0; i <= w / 2; i++, p += 2)
     {
-        const int16_t * a = p + y * 2 * stride, * b = a + stride;
-        int j = y >> 2, pos = y & 3;
-        for (int i = 0; i < w / 8; i++, a += 8, b += 8)
+        /* one column of Bayer cells, two pixels at once: t = sum of low + 256 * high bytes, h = sum of high bytes */
+        const uint8_t * q = p;
+        #define TWO_ROWS \
+        { \
+            uint32_t v = *(const uint16_t *) q; q += stride; \
+            uint32_t z = *(const uint16_t *) q; q += stride; \
+            t += v; h += v >> 8; t += z; h += z >> 8; \
+        }
+        int top = 0;
+        for (int j = 0; j <= BLK; j++)
         {
-            int c0 = a[0] + a[1] + b[0] + b[1], c1 = a[2] + a[3] + b[2] + b[3];
-            int c2 = a[4] + a[5] + b[4] + b[5], c3 = a[6] + a[7] + b[6] + b[7];
-            int c4 = a[8] + a[9] + b[8] + b[9];
-            if (lo)
+            uint32_t t = 0, h = 0;
+            TWO_ROWS
+            int s = (t - 255 * h) * fy, col = 0;
+            if (j < BLK)
             {
-                *lo = MIN(*lo, MIN(MIN(c0, c1), MIN(c2, c3)));
-                *hi = MAX(*hi, MAX(MAX(c0, c1), MAX(c2, c3)));
+                TWO_ROWS TWO_ROWS TWO_ROWS
+                col = (t - 255 * h) * 16 - s;
             }
-            int h = (c0 * (16 - fx) + (c1 + c2 + c3) * 16 + c4 * fx) >> 4;
-            if (pos == 0)
+            if (j)
             {
-                if (j) sum[j-1][i] += h * fy;
-                if (j < BLK) sum[j][i] += h * (16 - fy);
+                /* with a part of the first cell of the block below */
+                int c = top + s;
+                int z = i & 3, k = j - 1;
+                if (!z)
+                {
+                    if (i) sum[k][i / 4 - 1] = part[k] + (c - before[k]) * fx;
+                    before[k] = c;
+                    part[k] = 0;
+                }
+                part[k] += c * 16;
             }
-            else sum[j][i] += h * 16;
+            top = col;
         }
     }
-}   /* 64 pixels * 16 */
+}   /* 64 pixels * 256 */
+
+static int contrast(const uint8_t * p, int stride, int w)
+{
+    int lo = 1 << 20, hi = 0;
+    for (int y = 0; y < PT_TILE_H; y += 4, p += 4 * stride)
+        for (int x = 0; x < w; x += 4)
+        {
+            int c = p[x] + p[x+1] + p[x+stride] + p[x+stride+1];
+            lo = MIN(lo, c); hi = MAX(hi, c);
+        }
+    return (hi - lo) / 4;
+}
 
 /* did anything in this tile move, or change? */
-static int differs(const struct tile * t, int k, int w, int black)
+static int differs(int a[BLK][COLS], const struct tile * t, int k, int w, int limit)
 {
-    int a[BLK][PT_TILE_MAX / 8], b[BLK][PT_TILE_MAX / 8], lo = 1 << 20, hi = 0;
-    block_sums(t->px[0], t->stride, w, 0, 0, a, &lo, &hi);
-    block_sums(t->px[k], t->stride, w, t->sx[k], t->sy[k], b, 0, 0);
-    int contrast = (hi - lo) / 4;                       /* per pixel */
+    int b[BLK][COLS];
+    block_sums(t->px[k], t->stride, w, t->sx[k], t->sy[k], b);
     for (int j = 0; j < BLK; j++)
         for (int i = 0; i < w / 8; i++)
         {
-            int d = 0, level = (a[j][i] >> 10) - black;
-            d = level - ((((b[j][i] >> 10) - black) * t->gain[k]) >> 12);
+            int level = a[j][i] >> 10;                  /* code * 16 */
+            int d = level - (((b[j][i] >> 10) * t->gain[k]) >> 12);
             /* noise; and at edges, alignment is not perfect */
-            if (ABS(d) > 16 + MAX(level, 0) / 16 + contrast / 12) return 1;
+            if (ABS(d) > limit + level / 32) return 1;
         }
     return 0;
-}
-
-static void load(const struct pt_set * s, int k, int x, int y, int w, int16_t * dst, int stride)
-{
-    /* x is even, but unpacking starts at multiples of 8: keep the remainder at the start */
-    const uint8_t * p = (const uint8_t *) s->data[k] + (y - s->first[k]) * s->g.pitch + x / 8 * 14;
-    int len = ((x & 7) + w + 7) & ~7;
-    for (int i = 0; i < PT_TILE_H + 2 * MARGIN; i++, p += s->g.pitch, dst += stride)
-        ps_unpack_line(p, len, dst);
 }
 
 /* centre of output pixel, see out_pos in ps_core.c */
 static int out_pos(int X2, int scale) { return (X2 + 1) * PS_ONE / (2 * scale) - PS_ONE / 2; }
 
-void pt_render_band(const struct pt_set * s, struct pt_out * o, int y, void * mem)
+static void fir_row(const struct filter * f, int phases, int off, int n, uint16_t * out)
 {
-    const uint16_t * cov = mem;
-    int32_t * acc = (int32_t *)((uint16_t *) mem + COV_SIZE);
-    int16_t * buf = (int16_t *)(acc + PT_TILE_MAX);
-    const int S = o->scale, P = 2 * S, stride = PT_TILE_MAX + 24;
-    const int cfa = s->g.cfa, W = o->w * S;
+    /* writes that miss the cache are slow, unless the line has been read before */
+    for (int i = 0; i < n * phases; i += 16) (void) *(const volatile uint16_t *)(out + i);
+    (void) *(const volatile uint16_t *)(out + n * phases - 1);
+    void (*fir)(const struct filter *, int, int, uint16_t *) = phases == 4 ? fir_4 : phases == 2 ? fir_2 : fir_1;
+    for (int i = 0; i < phases; i++) fir(f + i, off, n, out + i);
+}
+
+void pt_render_band(const struct pt_set * s, struct pt_out * o, int y, void * memory)
+{
+    struct mem * m = memory;
+    const int S = o->scale, P = 2 * S, cfa = s->g.cfa, W = o->w * S;
+    int gain[PT_MAX_FRAMES];
     y += o->y0;
+    for (int k = 0; k < s->n; k++) gain[k] = iroot(s->gain[k] << 12);
 
     for (int tx = 0; tx < o->w; tx += o->tile_w)
     {
-        int x = o->x0 + tx, w = MIN(o->tile_w, o->w - tx), n = w / 2;
-        int d[PT_MAX_FRAMES][2];
-        struct tile t = { .n = 0, .stride = stride, .black = s->black };
+        int x = o->x0 + tx, w = MIN(o->tile_w, o->w - tx), n = w / 2, limit = 0;
+        int d[PT_MAX_FRAMES][2], ref[BLK][COLS];
+        struct tile t;
+        t.n = 0;
+        t.stride = s->g.width;
         pt_displacement(s, x + w / 2, y + PT_TILE_H / 2, d);
 
         for (int i = 0; i < s->n; i++)
@@ -640,42 +781,47 @@ void pt_render_band(const struct pt_set * s, struct pt_out * o, int y, void * me
                 if (top < s->first[k] || top + PT_TILE_H + 2 * MARGIN > s->first[k] + s->lines[k]) continue;
             }
             o->total += k != s->ref;
-            int16_t * dst = buf + t.n * stride * (PT_TILE_H + 2 * MARGIN);
-            load(s, k, left, top, w + 2 * MARGIN, dst, stride);
-            t.px[t.n] = dst + (left & 7) + MARGIN + MARGIN * stride;
+            t.px[t.n] = (const uint8_t *) s->data[k] + (y + iy - s->first[k]) * t.stride + x + ix;
             t.sx[t.n] = d[k][0] - ix * PS_ONE;
             t.sy[t.n] = d[k][1] - iy * PS_ONE;
-            t.gain[t.n] = s->gain[k];
+            t.gain[t.n] = gain[k];
             t.n++;
-            if (t.n > 1 && differs(&t, t.n - 1, w, s->black)) { t.n--; o->rejected++; }
+            if (t.n == 1)
+            {
+                block_sums(t.px[0], t.stride, w, 0, 0, ref);
+                limit = 32 + contrast(t.px[0], t.stride, w) * 16 / 12;
+            }
+            else if (differs(ref, &t, t.n - 1, w, limit)) { t.n--; o->rejected++; }
         }
 
-        struct filter tap;
+        /* first all filters, then line by line, which is better for the cache */
+        struct filter * raw = m->f, * green = raw + 16, * rb = green + 16;
         for (int Y = 0; Y < P; Y++)
             for (int X = 0; X < P; X++)
             {
                 int u = out_pos(2 * X, S), v = out_pos(2 * Y, S);
-                if (o->raw)
-                {
-                    plan(cov, &t, cfa, (cfa >> (((Y & 1) * 2 + (X & 1)) * 8)) & 0xFF, u, v, PS_ONE / S, 0, &tap);
-                    for (int r = 0; r < PT_TILE_H; r += 2)
-                        fir(acc, &tap, r * stride, n, o->raw + (r * S + Y) * W + tx * S + X, P);
-                }
-                if (o->green)
-                {
-                    plan(cov, &t, cfa, 1, u, v, PS_ONE / S, o->sharpen, &tap);
-                    for (int r = 0; r < PT_TILE_H; r += 2)
-                        fir(acc, &tap, r * stride, n, o->green + (r * S + Y) * W + tx * S + X, P);
-                }
+                if (o->raw) plan(m, &t, cfa, (cfa >> (((Y & 1) * 2 + (X & 1)) * 8)) & 0xFF, u, v, m->cov, raw + Y * P + X);
+                if (o->green) plan(m, &t, cfa, 1, u, v, m->sharp, green + Y * P + X);
             }
         if (o->green)
             for (int c = 0; c < 2; c++)
                 for (int Y = 0; Y < S; Y++)
                     for (int X = 0; X < S; X++)
-                    {
-                        plan(cov, &t, cfa, c * 2, out_pos(4 * X + 1, S), out_pos(4 * Y + 1, S), 0, 0, &tap);
-                        for (int r = 0; r < PT_TILE_H; r += 2)
-                            fir(acc, &tap, r * stride, n, o->rb[c] + (r / 2 * S + Y) * (W / 2) + tx * S / 2 + X, S);
-                    }
+                        plan(m, &t, cfa, c * 2, out_pos(4 * X + 1, S), out_pos(4 * Y + 1, S), m->cov, rb + (c * S + Y) * S + X);
+
+        for (int r = 0; r < PT_TILE_H; r += 2)
+        {
+            int off = r * t.stride;
+            for (int Y = 0; Y < P; Y++)
+            {
+                int pos = (r * S + Y) * W + tx * S;
+                if (o->raw) fir_row(raw + Y * P, P, off, n, o->raw + pos);
+                if (o->green) fir_row(green + Y * P, P, off, n, o->green + pos);
+            }
+            if (o->green)
+                for (int c = 0; c < 2; c++)
+                    for (int Y = 0; Y < S; Y++)
+                        fir_row(rb + (c * S + Y) * S, S, off, n, o->rb[c] + (r / 2 * S + Y) * (W / 2) + tx * S / 2);
+        }
     }
 }

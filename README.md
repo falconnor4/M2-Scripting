@@ -31,17 +31,24 @@ Try it on unimportant photos first.
 |---|---|
 | Every photo | *ON, fuse later* only takes the bursts; use *Fuse last burst* when it suits you |
 | Frames per photo | 4 is fast, 6 is good, 8 is slightly better |
-| Output size | 72 MP, or 18 MP, which takes about a third of the time |
+| Output size | 72 MP, or 18 MP, which takes about a third to half of the time |
 | File format | JPEG, DNG or both |
-| Extra photos | Keep the source photos (default), or delete all but the first after fusing |
+| Save all shots | OFF (default): only the finished photo is kept. ON: also the shots it is made of |
+| Canon decoder | ON: raw photos are read with the camera's own hardware |
+
+**One press gives one photo.** The shots of a burst (CR2, and JPG if there are
+any) are deleted once the result is safely written. With *File format* on JPEG,
+that means no raw file is left: choose DNG or both if you want one. The shots stay
+if fusing fails or is cancelled, and *Fuse last burst* never deletes photos it
+found by itself.
 
 Bursts not yet fused are forgotten when the camera is switched off, but *Fuse
 last burst* finds the last one on the card.
 
-**Speed.** The burst should take a second or two. Fusing is slow: from counted
-instructions, roughly 2 minutes for an 18 MP JPEG and 5 or more for 72 MP, with 6
-photos. This has not been measured on a camera; the message at the end shows the
-real times.
+**Speed.** The burst should take a second or two. Fusing 6
+photos should take roughly 40 seconds for 18 MP and 1.5 to 2 minutes for 72 MP.
+These are estimates from counted instructions, not measured on a camera; the
+message at the end shows the real times.
 
 Not used in movie mode, bulb, Handheld Night Scene, HDR Backlight Control, with
 exposures longer than 1 second, or together with ML's intervalometer or HDR
@@ -50,7 +57,7 @@ autofocus is moved off the shutter button; both are restored afterwards.
 
 ### How it works
 
-1. Each CR2 is decompressed and compared to the first one in 20 windows. A smooth
+1. Each CR2 is decompressed (by the camera's lossless JPEG hardware) and compared to the first one in 20 windows. A smooth
    function fitted through these shifts covers movement, rotation, perspective
    and lens distortion.
 2. The sharpest photo becomes the reference; blurred ones are left out.
@@ -130,12 +137,12 @@ to the true 2x image:
 
 | Handheld photos | PSNR |
 |---|---|
-| 1 photo, enlarged | 29.0 dB |
-| 4 photos | 32.4 dB |
-| 6 photos | 35.6 dB |
-| 8 photos | 35.9 dB |
-| 6 photos, noisy | 34.4 dB |
-| 6 photos, one of them blurred | 35.1 dB |
+| 1 photo, enlarged | 28.6 dB |
+| 4 photos | 32.0 dB |
+| 6 photos | 34.9 dB |
+| 8 photos | 35.2 dB |
+| 6 photos, noisy | 33.7 dB |
+| 6 photos, one of them blurred | 34.3 dB |
 
 | Tripod, LiveView | PSNR |
 |---|---|

@@ -42,7 +42,8 @@ CONFIG_INT("pixshift.sharpen", ps_out_sharpen, 5);
 CONFIG_INT("pixshift.burst", ps_burst_mode, PS_BURST_OFF);
 CONFIG_INT("pixshift.burst.frames", ps_burst_frames, 6);
 CONFIG_INT("pixshift.burst.size", ps_burst_size, 1);
-CONFIG_INT("pixshift.burst.extra", ps_burst_extra, 0);
+CONFIG_INT("pixshift.burst.save.all", ps_save_all, 0);
+CONFIG_INT("pixshift.burst.hw", ps_burst_hw, 1);
 #define WANT_DNG  (ps_out_format != 1)
 #define WANT_JPEG (ps_out_format != 0)
 
@@ -341,22 +342,20 @@ void ps_jpeg_flush(struct ps_output * o, struct ps_jpeg * j)
     j->out = o->buf;
 }
 
-void ps_jpeg_blocks(struct ps_output * o, struct ps_jpeg * j, const int8_t * planes, int W)
+void ps_jpeg_blocks(struct ps_output * o, struct ps_jpeg * j, const uint8_t * planes, int W)
 {
-    const int8_t * cb = planes + 16 * W, * cr = cb + 4 * W;
+    const uint8_t * cb = planes + 16 * W, * cr = cb + 4 * W;
     for (int x = 0; x < W; x += 16)
     {
-        int16_t by[4][64], bb[64], br[64];
         if (j->out - o->buf > WRITE_SIZE - PS_JPEG_MCU_MAX) ps_jpeg_flush(o, j);
-        ps_jpeg_get_mcu(planes, cb, cr, W, x, by, bb, br);
-        ps_jpeg_mcu(j, by, bb, br);
+        ps_jpeg_mcu(j, planes + x, cb + x / 2, cr + x / 2, W);
     }
 }
 
 /* PS_BAND sensor lines -> 2 rows of JPEG blocks */
-static void jpeg_band(struct ps_output * o, int Y, int W, int8_t * planes)
+static void jpeg_band(struct ps_output * o, int Y, int W, uint8_t * planes)
 {
-    int8_t * py = planes, * cb = planes + 16 * W, * cr = cb + 4 * W;
+    uint8_t * py = planes, * cb = planes + 16 * W, * cr = cb + 4 * W;
     for (int y = Y; y < Y + PS_BAND * PS_SCALE; y += 16)
     {
         for (int i = 0; i < 16; i += 2)
@@ -394,7 +393,7 @@ static void get_white_balance(int * gain_r, int * gain_b, int16_t * line_buf)
     ps_wb_from_kelvin(P.ri.color_matrix1, kelvin, gain_r, gain_b);
 }
 
-static const char * render_all(void * work, int8_t * planes, int num, int * W, int * H, int * gap)
+static const char * render_all(void * work, uint8_t * planes, int num, int * W, int * H, int * gap)
 {
     static struct ps_output dng, jpg;
     memset(&dng, 0, sizeof(dng));
@@ -804,11 +803,11 @@ static struct menu_entry pixshift_menu[] =
                 .help = "5: fine detail gets back the contrast lost to pixel size.",
             },
             {
-                .name = "Extra photos",
-                .priv = &ps_burst_extra,
+                .name = "Save all shots",
+                .priv = &ps_save_all,
                 .max = 1,
-                .choices = CHOICES("Keep", "Delete when fused"),
-                .help = "What to do with the source photos. The first one is always kept.",
+                .help = "OFF: only the finished photo is kept. ON: also the shots it's made of.",
+                .help2 = "They always stay, if fusing doesn't work.",
             },
             {
                 .name = "Fuse last burst",
@@ -816,6 +815,13 @@ static struct menu_entry pixshift_menu[] =
                 .priv = ps_burst_fuse_now,
                 .update = fuse_update,
                 .help = "Bursts that are waiting, or else the last photos on the card.",
+            },
+            {
+                .name = "Canon decoder",
+                .priv = &ps_burst_hw,
+                .max = 1,
+                .help = "Read raw photos with the camera's hardware (EOS M2 1.0.3 only). Faster.",
+                .help2 = "Switches itself off if it doesn't work.",
             },
             {
                 .name = "Tripod, LiveView",
@@ -916,5 +922,6 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(ps_burst_mode)
     MODULE_CONFIG(ps_burst_frames)
     MODULE_CONFIG(ps_burst_size)
-    MODULE_CONFIG(ps_burst_extra)
+    MODULE_CONFIG(ps_save_all)
+    MODULE_CONFIG(ps_burst_hw)
 MODULE_CONFIGS_END()

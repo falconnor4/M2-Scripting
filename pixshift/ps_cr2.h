@@ -31,5 +31,7 @@ struct ps_cr2_in
 #define PS_CR2_WORK (32 * 1024)                          /* bytes of work memory */
 /* percent: called now and then; return 0 to cancel. Returns 0 on error */
 int ps_cr2_decode(const struct ps_cr2 * c, const struct ps_cr2_in * in, void * frame, void * work, int (*progress)(int percent));
+/* are the first rows of this frame right? (it was decoded by somebody else) */
+int ps_cr2_check(const struct ps_cr2 * c, const struct ps_cr2_in * in, const void * frame, void * work, int rows);
 
 #endif

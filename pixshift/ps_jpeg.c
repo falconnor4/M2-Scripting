@@ -5,6 +5,7 @@
 
 #pragma GCC optimize ("O2")
 
+#define ABS(a)    ((a) < 0 ? -(a) : (a))
 #define MIN(a,b)  ((a) < (b) ? (a) : (b))
 #define MAX(a,b)  ((a) > (b) ? (a) : (b))
 #define COERCE(x,lo,hi) MAX(MIN((x),(hi)),(lo))
@@ -131,7 +132,7 @@ void ps_color_init(struct ps_color * c, const int32_t * matrix, int gain_r, int 
 
 void ps_color_rows(const struct ps_color * c, const uint16_t * g0, const uint16_t * g1,
                    const uint16_t * r, const uint16_t * b, int width,
-                   int8_t * y0, int8_t * y1, int8_t * cb, int8_t * cr)
+                   uint8_t * y0, uint8_t * y1, uint8_t * cb, uint8_t * cr)
 {
     int black = c->black;
     int wr = c->wb[0], wg = c->wb[1], wb = c->wb[2];
@@ -155,19 +156,115 @@ void ps_color_rows(const struct ps_color * c, const uint16_t * g0, const uint16_
 
         /* fine detail comes from green and is the same in all channels
          * (matrix rows add up to 1, so it can be added after the matrix) */
-        int8_t * out[2] = {y0 + x, y1 + x};
+        uint8_t * out[2] = {y0 + x, y1 + x};
         for (int i = 0; i < 4; i++)
         {
             int d = a[i] - G;
             int Y = 77 * CURVE(cR + d) + 150 * CURVE(cG + d) + 29 * CURVE(cB + d);
-            out[i >> 1][i & 1] = ((Y + 128) >> 8) - 128;
+            out[i >> 1][i & 1] = (Y + 128) >> 8;
         }
 
         int sR = CURVE(cR), sG = CURVE(cG), sB = CURVE(cB);
         int u = (-43 * sR -  85 * sG + 128 * sB + 128) >> 8;
         int v = (128 * sR - 107 * sG -  21 * sB + 128) >> 8;
-        *cb++ = COERCE(u, -128, 127);
-        *cr++ = COERCE(v, -128, 127);
+        *cb++ = COERCE(u, -128, 127) + 128;
+        *cr++ = COERCE(v, -128, 127) + 128;
+    }
+}
+
+/* The same for levels stored as square roots (pt_encode, times 64). Colour is only
+ * computed for each block of 2x2 pixels; detail within it comes from green, through
+ * the tone curve. Square root and gamma are nearly the same, so it's almost linear.
+ * range: levels covered by codes, including the offset */
+void ps_color_init_codes(struct ps_color * c, int offset, int range)
+{
+    for (int i = 0; i < 3; i++)
+    {
+        /* code 255 * 64, squared, is 16256 << 14 */
+        c->sq[i] = (int)((float) c->wb[i] * (float) range / 16256.0f + 0.5f);       /* Q12 */
+        c->sub[i] = (offset * c->wb[i]) >> 12;
+    }
+    for (int i = 0; i < 2048; i++)
+    {
+        int v = i * 8 + 4, l = ((((v * v) >> 14) * c->sq[1]) >> 12) - c->sub[1];
+        c->tone[i] = c->curve[COERCE(l, 0, 16383) >> 2];
+    }
+}
+
+void ps_color_codes(const struct ps_color * c, const uint16_t * g0, const uint16_t * g1,
+                    const uint16_t * r, const uint16_t * b, int width,
+                    uint8_t * y0, uint8_t * y1, uint8_t * cb, uint8_t * cr)
+{
+    const uint8_t * tone = c->tone;
+    while (width > 0)
+    {
+        /* in short pieces, so that everything stays in the cache */
+        int16_t base[64], * p = base;
+        int n = MIN(width, 128);
+        width -= n;
+
+        /* writes that miss the cache are slow, unless the line has been read before */
+        for (int i = 0; i < n; i += 32)
+        {
+            (void) *(volatile uint8_t *)(y0 + i); (void) *(volatile uint8_t *)(y1 + i);
+            (void) *(volatile uint8_t *)(cb + i / 2); (void) *(volatile uint8_t *)(cr + i / 2);
+        }
+
+        /* first colour ... */
+        const uint16_t * q0 = g0, * q1 = g1, * end = g0 + n;
+        do
+        {
+            uint32_t g = (q0[0] + q0[1] + q1[0] + q1[1]) >> 2, x;
+            q0 += 2; q1 += 2;
+
+            /* linear; all limited to where green clips, to keep highlights white */
+            int G = (((g * g) >> 14) * c->sq[1] >> 12) - c->sub[1];
+            x = *r++;
+            int R = (((x * x) >> 14) * c->sq[0] >> 12) - c->sub[0];
+            x = *b++;
+            int B = (((x * x) >> 14) * c->sq[2] >> 12) - c->sub[2];
+            G = MIN(G, 16383);
+            R = MIN(R, 16383) - G;
+            B = MIN(B, 16383) - G;
+
+            /* matrix rows add up to 1 */
+            int cR = G + ((R * c->m[0][0] + B * c->m[0][2]) >> 12);
+            int cG = G + ((R * c->m[1][0] + B * c->m[1][2]) >> 12);
+            int cB = G + ((R * c->m[2][0] + B * c->m[2][2]) >> 12);
+            if ((uint32_t)(cR | cG | cB) > 16383)
+            {
+                cR = COERCE(cR, 0, 16383);
+                cG = COERCE(cG, 0, 16383);
+                cB = COERCE(cB, 0, 16383);
+            }
+            cR = c->curve[cR >> 2]; cG = c->curve[cG >> 2]; cB = c->curve[cB >> 2];
+
+            int Y = 77 * cR + 150 * cG + 29 * cB + 128;         /* Q8 */
+            *p++ = (Y >> 8) - tone[g >> 3];
+            int u = (((cB << 8) - Y) * 144 + (128 << 16) + 50000) >> 16;
+            int v = (((cR << 8) - Y) * 183 + (128 << 16) + 56000) >> 16;
+            *cb++ = MIN(u, 255);
+            *cr++ = MIN(v, 255);
+        }
+        while (q0 != end);
+
+        /* ... then detail */
+        for (int i = 0; i < 2; i++)
+        {
+            const uint16_t * q = i ? g1 : g0;
+            uint8_t * y = i ? y1 : y0, * stop = y + n;
+            p = base;
+            do
+            {
+                int d = *p++, s = d + tone[q[0] >> 3], t = d + tone[q[1] >> 3];
+                q += 2;
+                if ((uint32_t)(s | t) > 255) { s = COERCE(s, 0, 255); t = COERCE(t, 0, 255); }
+                y[0] = s; y[1] = t;
+                y += 2;
+            }
+            while (y != stop);
+        }
+        g0 += n; g1 += n; y0 += n; y1 += n;
     }
 }
 
@@ -246,8 +343,9 @@ static void put_huff(struct ps_jpeg * j, int ac, int ch)
     for (int len = 1; len <= 16; len++, code <<= 1)
         for (int i = 0; i < bits[len-1]; i++, k++)
         {
-            j->code[ac][ch][vals[k]] = code++;
-            j->size[ac][ch][vals[k]] = len;
+            /* code, followed by room for the extra bits; and total length */
+            int extra = vals[k] & 15;
+            j->huff[ac][ch][vals[k]] = (uint32_t) code++ << (extra + 5) | (len + extra);
         }
 }
 
@@ -273,9 +371,18 @@ void ps_jpeg_begin(struct ps_jpeg * j, int width, int height, int quality)
         {
             int q = COERCE((std_q[t][i] * scale + 50) / 100, 1, 255);
             j->q[t][i] = q;
-            j->rq[t][i] = (65536 + q * 4) / (q * 8);    /* DCT output is scaled by 8 */
         }
-        for (int i = 0; i < 64; i++) put_byte(j, j->q[t][zigzag[i]]);
+        for (int i = 0; i < 64; i++)
+        {
+            /* the DCT leaves out these factors, and its input is doubled */
+            static const float aan[8] = {1.0f, 1.387039845f, 1.306562965f, 1.175875602f, 1.0f, 0.785694958f, 0.541196100f, 0.275899379f};
+            int k = zigzag[i];
+            put_byte(j, j->q[t][k]);
+            j->zz[t][i].pos = ((k & 7) << 3 | k >> 3) * 2;      /* rows and columns are swapped */
+            j->zz[t][i].rq = (int)(1048576.0f / ((float) j->q[t][k] * 16.0f * aan[k & 7] * aan[k >> 3]) + 0.5f);
+        }
+        j->zz[t][64].pos = 128;                                 /* end marker, see encode_block */
+        j->zz[t][64].rq = 16384;
     }
 
     put_word(j, 0xFFC0); put_word(j, 17); put_byte(j, 8);
@@ -288,121 +395,169 @@ void ps_jpeg_begin(struct ps_jpeg * j, int width, int height, int quality)
     static const uint8_t sos[] = {0xFF,0xDA,0,12, 3, 1,0x00, 2,0x11, 3,0x11, 0,63,0};
     for (unsigned i = 0; i < sizeof(sos); i++) put_byte(j, sos[i]);
 
-    j->bits = 0; j->nbits = 0;
+    j->bits = 0; j->nbits = 32;
     j->dc[0] = j->dc[1] = j->dc[2] = 0;
 }
 
-static inline void put_bits(struct ps_jpeg * j, uint32_t v, int n)
+/* nbits: how many are free */
+static inline __attribute__((always_inline)) void put_bits(struct ps_jpeg * j, uint32_t v, int n)
 {
-    j->bits = (j->bits << n) | v;       /* at most 7 + 16 bits pending */
-    j->nbits += n;
-    while (j->nbits >= 8)
-    {
-        uint8_t b = j->bits >> (j->nbits - 8);
-        *j->out++ = b;
-        if (b == 0xFF) *j->out++ = 0;
-        j->nbits -= 8;
-    }
-}
+    int left = j->nbits - n;
+    if (left > 0) { j->bits |= v << left; j->nbits = left; return; }
 
-/* One 1-D pass of the DCT (Loeffler, Ligtenberg, Moschytz), 13-bit constants */
-#define C(x) ((int)((x) * 8192.0 + 0.5))
-static void dct_1d(int16_t * d, int s, int up, int down)
-{
-    int a0 = d[0] + d[7*s], a7 = d[0] - d[7*s];
-    int a1 = d[s] + d[6*s], a6 = d[s] - d[6*s];
-    int a2 = d[2*s] + d[5*s], a5 = d[2*s] - d[5*s];
-    int a3 = d[3*s] + d[4*s], a4 = d[3*s] - d[4*s];
-    int r = 1 << (down - 1);
-
-    int b0 = a0 + a3, b3 = a0 - a3, b1 = a1 + a2, b2 = a1 - a2;
-    if (up)
+    uint32_t w = j->bits | v >> -left;
+    j->nbits = left + 32;
+    j->bits = left ? v << (left + 32) : 0;
+    uint8_t * out = j->out;
+    if ((w & 0x80808080) & ((w & 0x7F7F7F7F) + 0x01010101))     /* any 0xFF? */
     {
-        d[0]   = (b0 + b1) * 4;
-        d[4*s] = (b0 - b1) * 4;
+        for (int s = 24; s >= 0; s -= 8)
+        {
+            uint8_t b = w >> s;
+            *out++ = b;
+            if (b == 0xFF) *out++ = 0;
+        }
     }
     else
     {
-        d[0]   = (b0 + b1 + 2) >> 2;
-        d[4*s] = (b0 - b1 + 2) >> 2;
+        out[0] = w >> 24; out[1] = w >> 16; out[2] = w >> 8; out[3] = w;
+        out += 4;
     }
-    int z = (b2 + b3) * C(0.541196100);
-    d[2*s] = (z + b3 * C(0.765366865) + r) >> down;
-    d[6*s] = (z - b2 * C(1.847759065) + r) >> down;
-
-    int z1 = (a4 + a7) * -C(0.899976223), z2 = (a5 + a6) * -C(2.562915447);
-    int z3 = a4 + a6, z4 = a5 + a7;
-    int z5 = (z3 + z4) * C(1.175875602);
-    z3 = z3 * -C(1.961570560) + z5;
-    z4 = z4 * -C(0.390180644) + z5;
-    d[7*s] = (a4 * C(0.298631336) + z1 + z3 + r) >> down;
-    d[5*s] = (a5 * C(2.053119869) + z2 + z4 + r) >> down;
-    d[3*s] = (a6 * C(3.072711026) + z2 + z3 + r) >> down;
-    d[s]   = (a7 * C(1.501321110) + z1 + z4 + r) >> down;
+    j->out = out;
 }
 
-static inline int bit_length(int v) { return v ? 32 - __builtin_clz(v) : 0; }
+/* Two columns at once: v = high * 65536 + low, both signed. Sums and differences
+ * just work. Only for multiplications they have to be separated, and there, high
+ * may be 1 too low, because of the sign of the other one; that hardly matters. */
+typedef uint32_t pair;
+#define PAIR(h, l) (((uint32_t)((h) >> 14) << 16) + (uint32_t)((l) >> 14))
 
-static void encode_block(struct ps_jpeg * j, int16_t * d, int comp)
+/* half of a word * half of another one: b = bottom, t = top */
+#if defined(__arm__)
+#define SMUL(x, y) static inline __attribute__((always_inline)) int32_t mul_##x##y(pair a, uint32_t c) { int32_t r; asm("smul" #x #y " %0, %1, %2" : "=r"(r) : "r"(a), "r"(c)); return r; }
+#else
+#define PS_HALF_b(v) ((int16_t)(v))
+#define PS_HALF_t(v) ((int32_t)(v) >> 16)
+#define SMUL(x, y) static inline int32_t mul_##x##y(pair a, uint32_t c) { return PS_HALF_##x(a) * PS_HALF_##y(c); }
+#endif
+SMUL(b, b) SMUL(b, t) SMUL(t, b) SMUL(t, t)
+
+#define C(x)      ((uint32_t)((x) * 16384.0 + 0.5))
+#define C01       (C(0.707106781) | C(0.541196100) << 16)
+#define C23       (C(1.306562965) | C(0.382683433) << 16)
+
+/* Arai, Agui, Nakajima; s = distance between rows; o = distance in output */
+static inline __attribute__((always_inline)) void dct_1d(const pair * d, int s, pair * q, int o)
 {
-    int t = comp > 0;
-    for (int i = 0; i < 8; i++) dct_1d(d + i * 8, 1, 1, 11);
-    for (int i = 0; i < 8; i++) dct_1d(d + i, 8, 0, 15);
+    pair a, b, t0, t1, t2, t3, t4, t5, t6, t7;
+    a = d[0];   b = d[7*s]; t0 = a + b; t7 = a - b;
+    a = d[s];   b = d[6*s]; t1 = a + b; t6 = a - b;
+    a = d[2*s]; b = d[5*s]; t2 = a + b; t5 = a - b;
+    a = d[3*s]; b = d[4*s]; t3 = a + b; t4 = a - b;
 
-    int run = 0;
-    for (int i = 0; i < 64; i++)
-    {
-        int k = zigzag[i];
-        int v = d[k];
-        int a = ((v < 0 ? -v : v) * j->rq[t][k] + 32768) >> 16;
-        if (i == 0)
+    a = t0 + t3; t3 = t0 - t3;
+    b = t1 + t2; t2 = t1 - t2;
+    q[0]   = a + b;
+    q[4*o] = a - b;
+    t2 += t3;
+    t2 = PAIR(mul_tb(t2, C01), mul_bb(t2, C01));
+    q[2*o] = t3 + t2;
+    q[6*o] = t3 - t2;
+
+    t4 += t5; t5 += t6; t6 += t7;
+    int l = mul_bt(t4, C01), h = mul_tt(t4, C01), m = mul_bb(t6, C23), n = mul_tb(t6, C23);
+    t4 -= t6;                           /* smaller than 2^15, see tests/test_jpeg.py */
+    int x = mul_bt(t4, C23), y = mul_tt(t4, C23);
+    l += x; m += x; h += y; n += y;
+    t4 = PAIR(h, l);
+    t6 = PAIR(n, m);
+    t5 = PAIR(mul_tb(t5, C01), mul_bb(t5, C01));
+    a = t7 + t5; b = t7 - t5;
+    q[5*o] = b + t4;
+    q[3*o] = b - t4;
+    q[o]   = a + t6;
+    q[7*o] = a - t6;
+}
+
+/* 8x8 pixels, aligned; output: two values per word, columns and rows swapped */
+static __attribute__((noinline)) void dct(const uint8_t * src, int pitch, pair * out)
+{
+    pair d[32], * p = d;
+    const uint32_t mask = 0x01FE01FE;
+    for (int y = 0; y < 8; y++, src += pitch)
+        for (int x = 0; x < 2; x++)
         {
-            v = v < 0 ? -a : a;
-            int diff = v - j->dc[comp];
-            j->dc[comp] = v;
-            int n = bit_length(diff < 0 ? -diff : diff);
-            put_bits(j, j->code[0][t][n], j->size[0][t][n]);
-            if (n) put_bits(j, (diff < 0 ? diff - 1 : diff) & ((1 << n) - 1), n);
-            continue;
+            uint32_t v = ((const uint32_t *) src)[x];
+            *p++ = v << 1 & mask;       /* pixels 0 and 2, doubled */
+            *p++ = v >> 7 & mask;       /* 1 and 3 */
         }
-        if (!a) { run++; continue; }
-        for (; run > 15; run -= 16) put_bits(j, j->code[1][t][0xF0], j->size[1][t][0xF0]);
-        a = MIN(a, 1023);
-        int n = bit_length(a);
-        int sym = run << 4 | n;
-        put_bits(j, j->code[1][t][sym], j->size[1][t][sym]);
-        put_bits(j, (v < 0 ? ~a : a) & ((1 << n) - 1), n);
-        run = 0;
-    }
-    if (run) put_bits(j, j->code[1][t][0], j->size[1][t][0]);
+    for (int i = 0; i < 4; i++) dct_1d(d + i, 4, d + i, 4);
+
+    /* swap rows and columns; the words are columns 0+2, 1+3, 4+6, 5+7 */
+    pair t[32];
+    const pair * q = d;
+    for (p = t; p < t + 4; p++, q += 8)
+        for (int x = 0; x < 4; x++)
+        {
+            pair a = q[x], b = q[x + 4], * r = p + (x + (x & 2)) * 4;
+            r[0] = (a & 0xFFFF) | b << 16;
+            r[8] = a >> 16 | (b & 0xFFFF0000);
+        }
+    for (int i = 0; i < 4; i++) dct_1d(t + i, 4, out + i, 4);
 }
 
-void ps_jpeg_mcu(struct ps_jpeg * j, int16_t y[4][64], int16_t cb[64], int16_t cr[64])
+static void encode_block(struct ps_jpeg * j, const uint8_t * src, int pitch, int comp)
 {
-    for (int i = 0; i < 4; i++) encode_block(j, y[i], 0);
-    encode_block(j, cb, 1);
-    encode_block(j, cr, 2);
+    uint32_t block[33];
+    int t = comp > 0;
+    dct(src, pitch, block);
+    block[0] -= 128 * 2 * 64;           /* pixels are 0 ... 255 */
+    block[32] = 16384;                  /* never 0, see below */
+
+    const char * d = (const char *) block;
+    const struct ps_zz * z = j->zz[t], * last = z, * end = z + 64;
+    const uint32_t * dc = j->huff[0][t], * ac = j->huff[1][t];
+
+    int v = (*(const int16_t *) d * z->rq + (1 << 19)) >> 20, diff = v - j->dc[comp];
+    j->dc[comp] = v;
+    int n = diff ? 32 - __builtin_clz(ABS(diff)) : 0;
+    uint32_t h = dc[n];
+    put_bits(j, h >> 5 | (((diff >> 31) + diff) & ((1 << n) - 1)), h & 31);
+
+    for (;;)
+    {
+        /* most of them are 0; the last one isn't */
+        do { z++; v = (*(const int16_t *)(d + z->pos) * z->rq + (1 << 19)) >> 20; } while (!v);
+        if (z == end) break;
+        int run = z - last - 1;
+        last = z;
+        for (; run > 15; run -= 16) put_bits(j, ac[0xF0] >> 5, ac[0xF0] & 31);
+        n = 32 - __builtin_clz(ABS(v));
+        h = ac[run << 4 | n];
+        put_bits(j, h >> 5 | (((v >> 31) + v) & ((1 << n) - 1)), h & 31);
+    }
+    if (last != end - 1) put_bits(j, ac[0] >> 5, ac[0] & 31);
+}
+
+void ps_jpeg_mcu(struct ps_jpeg * j, const uint8_t * y, const uint8_t * cb, const uint8_t * cr, int width)
+{
+    encode_block(j, y, width, 0);
+    encode_block(j, y + 8, width, 0);
+    encode_block(j, y + 8 * width, width, 0);
+    encode_block(j, y + 8 * width + 8, width, 0);
+    encode_block(j, cb, width / 2, 1);
+    encode_block(j, cr, width / 2, 2);
 }
 
 void ps_jpeg_end(struct ps_jpeg * j)
 {
-    if (j->nbits) put_bits(j, (1 << (8 - j->nbits)) - 1, 8 - j->nbits);
+    /* fill up with ones */
+    uint32_t w = j->bits;
+    if (j->nbits < 32) w |= (1u << j->nbits) - 1;
+    for (; j->nbits < 32; w <<= 8, j->nbits += 8)
+    {
+        put_byte(j, w >> 24);
+        if (w >> 24 == 0xFF) put_byte(j, 0);
+    }
     put_word(j, 0xFFD9);
-}
-
-static void get_block(const int8_t * p, int pitch, int16_t * out)
-{
-    for (int y = 0; y < 8; y++, p += pitch)
-        for (int x = 0; x < 8; x++) *out++ = p[x];
-}
-
-void ps_jpeg_get_mcu(const int8_t * y, const int8_t * cb, const int8_t * cr, int width, int x,
-                     int16_t oy[4][64], int16_t ocb[64], int16_t ocr[64])
-{
-    get_block(y + x, width, oy[0]);
-    get_block(y + x + 8, width, oy[1]);
-    get_block(y + x + 8 * width, width, oy[2]);
-    get_block(y + x + 8 * width + 8, width, oy[3]);
-    get_block(cb + x / 2, width / 2, ocb);
-    get_block(cr + x / 2, width / 2, ocr);
 }

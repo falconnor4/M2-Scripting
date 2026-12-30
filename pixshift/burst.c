@@ -3,7 +3,8 @@
  * As soon as you take a photo, a few more are taken automatically. Hands always
  * move by a fraction of a pixel or more, so each has different samples of the
  * scene. Later, when the camera is idle, they are read back from the card,
- * aligned (ps_tiles.c) and fused in the background. Touching the shutter button
+ * aligned (ps_tiles.c) and fused in the background, and only the result is kept
+ * (unless you want all of them). Touching the shutter button
  * interrupts that, so the camera is always ready for the next photo.
  */
 
@@ -21,15 +22,19 @@
 #include "glue.h"
 #include "ps_cr2.h"
 #include "ps_tiles.h"
+#include "ps_hw.h"
 
 #define IDLE_MS       5000              /* start working after this long */
 #define MAX_JOBS      8
 #define STAGING       2048
+#define MAX_PIECES    32
+#define CHECK_ROWS    16
+#define HW_TRYING     "ML/SETTINGS/PSHIFT.HW"
 #define ALIGN(x, n)   (((x) + (n) - 1) & ~((n) - 1))
 
 volatile int ps_burst_fusing = 0;
 
-static struct job { int first, count; } jobs[MAX_JOBS];         /* file numbers */
+static struct job { int first, count, ours; } jobs[MAX_JOBS];         /* file numbers */
 static volatile int num_jobs = 0;
 static volatile int photo_started = 0;
 static volatile int shots = 0;          /* since the camera was last idle */
@@ -74,7 +79,8 @@ static int mode_ok()
     return 0;
 }
 
-static void add_job(int first, int count)
+/* ours: taken by us, so extra shots are not needed any more when done */
+static void add_job(int first, int count, int ours)
 {
     if (num_jobs == MAX_JOBS)
     {
@@ -82,7 +88,7 @@ static void add_job(int first, int count)
         memmove(jobs, jobs + 1, sizeof(jobs) - sizeof(jobs[0]));
         num_jobs--;
     }
-    jobs[num_jobs] = (struct job) { first, count };
+    jobs[num_jobs] = (struct job) { first, count, ours };
     num_jobs++;
 }
 
@@ -144,7 +150,7 @@ static void take_the_rest(int before)
 
     int count = MIN(files_since(before), PT_MAX_FRAMES);
     if (count < 2) NotifyBox(3000, "Pixel shift: no burst (%d photo)", count);
-    else add_job(DCIM_WRAP(before + 1), count);
+    else add_job(DCIM_WRAP(before + 1), count, 1);
 }
 
 static void fuse_task();
@@ -188,9 +194,12 @@ static struct
     struct pt_out out;
     struct ps_color color;
     struct ps_jpeg jpeg;
+    uint8_t lut[PT_CODES];
+    struct piece { uint8_t * start, * p; int left; } mem[MAX_PIECES];
+    int pieces;
     void * slots[PT_MAX_FRAMES];
     int num_slots;
-    int frame_size, stride;             /* stride: in the temporary file */
+    int frame_size, stride;             /* 8 bits per pixel; stride: in the temporary file */
     FILE * spill;
     int place[PT_MAX_FRAMES];           /* where each frame is: slot, or index in temporary file */
     /* card -> buf (uncached) -> staging (cached) */
@@ -239,16 +248,87 @@ static int decode_progress(int percent)
     return !stop();
 }
 
-static int decode(int num, const struct ps_cr2 * c, void * frame, uint8_t * mem /* PS_CR2_WORK + STAGING */)
+/* compressed data that is in memory already */
+static int read_nothing(void * ctx, uint8_t * buf, int size)
+{
+    (void) ctx; (void) buf;
+    return size;
+}
+
+/* If the camera ever hangs in there, it must not happen again: this file is still there after a restart */
+static int hw_tried = 0;
+
+static int hw_allowed()
+{
+    if (!ps_burst_hw || !ps_hw_ready()) return 0;
+    if (hw_tried) return 1;
+    if (is_file(HW_TRYING))
+    {
+        FIO_RemoveFile(HW_TRYING);
+        ps_burst_hw = 0;
+        NotifyBox(5000, "Pixel shift: Canon decoder caused\na problem, not used any more");
+        return 0;
+    }
+    return 1;
+}
+
+static int decode_hw(const struct ps_cr2 * c, uint8_t * src, uint8_t * frame, uint8_t * mem, const void * evict_mem)
+{
+    if (!hw_tried)
+    {
+        FILE * f = FIO_CreateFile(HW_TRYING);
+        if (!f) return 0;
+        FIO_CloseFile(f);
+    }
+    /* the last pixels must change */
+    volatile uint32_t * end = (volatile uint32_t *)(frame + c->width / 8 * 14 * c->height) - 1;
+    *end = 0x5A5AA5A5;
+    ps_evict_cache(evict_mem);
+    int ok = ps_hw_decode(c, src, frame) && *end != 0x5A5AA5A5;
+    ps_evict_cache(evict_mem);
+
+    /* never trust it blindly */
+    if (ok)
+    {
+        struct ps_cr2_in in = { read_nothing, 0, CACHEABLE(src), c->size };
+        ok = ps_cr2_check(c, &in, CACHEABLE(frame), mem, CHECK_ROWS);
+    }
+    if (!hw_tried) FIO_RemoveFile(HW_TRYING);
+    hw_tried = 1;
+    return ok;
+}
+
+/* src: room for compressed data, or 0; frame: 14 bits per pixel, uncached */
+static int decode(int num, const struct ps_cr2 * c, uint8_t * src, uint8_t * frame, uint8_t * mem /* PS_CR2_WORK + STAGING */, const void * evict_mem)
 {
     char name[100];
+    int ok = 0;
     cr2_name(name, sizeof(name), num, "CR2");
     B.f = FIO_OpenFile(name, O_RDONLY | O_SYNC);
     if (!B.f) return 0;
-    B.buf_pos = B.buf_len = 0;
     FIO_SeekSkipFile(B.f, c->offset, SEEK_SET);
+    if (src)
+    {
+        int size = c->size, pos = 0;
+        while (pos < size)
+        {
+            int n = MIN(size - pos, 4 * 1024 * 1024);
+            if (!decode_progress(50 * (pos / 1024) / (size / 1024 + 1)) || FIO_ReadFile(B.f, src + pos, n) != n) break;
+            pos += n;
+        }
+        FIO_CloseFile(B.f);
+        if (pos < size) return 0;
+        int hw = hw_allowed();
+        if (hw && decode_hw(c, src, frame, mem, evict_mem)) return 1;
+        struct ps_cr2_in in = { read_nothing, 0, CACHEABLE(src), c->size };
+        ps_evict_cache(evict_mem);
+        ok = ps_cr2_decode(c, &in, CACHEABLE(frame), mem, decode_progress);
+        if (hw && ok) ps_burst_hw = 0;      /* so it wasn't the file: don't try again */
+        return ok;
+    }
+    B.buf_pos = B.buf_len = 0;
     struct ps_cr2_in in = { read_some, 0, mem + PS_CR2_WORK, STAGING };
-    int ok = ps_cr2_decode(c, &in, frame, mem, decode_progress);
+    ok = ps_cr2_decode(c, &in, CACHEABLE(frame), mem, decode_progress);
     FIO_CloseFile(B.f);
     return ok;
 }
@@ -256,17 +336,18 @@ static int decode(int num, const struct ps_cr2 * c, void * frame, uint8_t * mem 
 /* from masked columns at the left, and from clipped highlights, if any */
 static void find_levels(const struct ps_cr2 * c, const uint8_t * frame, int16_t * line)
 {
-    int hist[256], total = 0, dark = 0, ndark = 0;
+    int hist[256], total = 0, dark = 0, ndark = 0, dev = 0;
     memset(hist, 0, sizeof(hist));
     for (int y = c->y1; y < c->y2; y += 16)
     {
         ps_unpack_line(frame + y * (c->width / 8 * 14), c->width, line);
-        for (int x = 8; x < c->x1 - 8; x++) { dark += line[x]; ndark++; }
+        /* noise: differences between neighbours of the same colour */
+        for (int x = 8; x < c->x1 - 8; x++) { dark += line[x]; dev += ABS(line[x] - line[x-2]); ndark++; }
         for (int x = c->x1; x < c->x2; x++) hist[line[x] >> 6]++;
         total += c->x2 - c->x1;
     }
     int black = ndark > 1000 ? (dark + ndark / 2) / ndark : 0;
-    B.s.black = black > 900 && black < 2600 ? black : 2048;
+    int noise = ndark > 1000 ? dev / ndark * 7 / 8 + 1 : 32;            /* mean difference -> deviation */
 
     int i = 255;
     for (int sum = 0; i > 0; i--)
@@ -274,7 +355,51 @@ static void find_levels(const struct ps_cr2 * c, const uint8_t * frame, int16_t 
         sum += hist[i];
         if (sum > total / 5000) break;
     }
-    B.s.white = i * 64 > 12500 ? i * 64 : 15000;
+    pt_set_levels(&B.s, black > 900 && black < 2600 ? black : 2048, i * 64 > 12500 ? i * 64 : 15000, noise);
+    pt_make_codes(&B.s, B.lut);
+}
+
+/* ------------------------------------------------------------------ memory */
+
+static void find_memory(struct memSuite * suite)
+{
+    struct memChunk * chunk = suite ? GetFirstChunkFromSuite(suite) : 0;
+    for (; chunk && B.pieces < MAX_PIECES; chunk = GetNextMemoryChunk(suite, chunk))
+    {
+        uint8_t * start = GetMemoryAddressOfMemoryChunk(chunk);
+        int skip = -(uintptr_t) start & 63;
+        B.mem[B.pieces++] = (struct piece) { start + skip, start + skip, GetSizeOfMemoryChunk(chunk) - skip };
+    }
+}
+
+static void reset_memory()
+{
+    for (int i = 0; i < B.pieces; i++)
+    {
+        struct piece * m = &B.mem[i];
+        m->left += m->p - m->start;
+        m->p = m->start;
+    }
+}
+
+/* from the smallest piece where it fits */
+static uint8_t * take(int size)
+{
+    struct piece * best = 0;
+    size = ALIGN(size, 512);
+    for (int i = 0; i < B.pieces; i++)
+        if (B.mem[i].left >= size && (!best || B.mem[i].left < best->left)) best = &B.mem[i];
+    if (!best) return 0;
+    uint8_t * p = best->p;
+    best->p += size;
+    best->left -= size;
+    return p;
+}
+
+static void take_slots(int max)
+{
+    for (B.num_slots = 0; B.num_slots < max; B.num_slots++)
+        if (!(B.slots[B.num_slots] = take(B.frame_size))) break;
 }
 
 /* bring in the sensor lines needed for as many rows as possible, starting at y;
@@ -286,7 +411,7 @@ static int load_strip(int y, int y_end, const void * evict_mem)
     for (int k = 0; k < s->n; k++) used += s->usable[k];
     int per_slot = (used + B.num_slots - 1) / B.num_slots;
     int share = B.frame_size / per_slot & ~63;
-    int lines = MIN(share / s->g.pitch, s->g.height);
+    int pitch = s->g.width, lines = MIN(share / pitch, s->g.height);
     int rows = MIN(ALIGN(y_end - y, PT_TILE_H), lines & ~(PT_TILE_H - 1));
     int first[PT_MAX_FRAMES], last[PT_MAX_FRAMES];
 
@@ -312,10 +437,10 @@ static int load_strip(int y, int y_end, const void * evict_mem)
         uint8_t * buf = (uint8_t *) B.slots[i / per_slot] + i % per_slot * share;
         i++;
         int count = COERCE(last[k] - first[k], 0, lines);
-        int size = count * s->g.pitch;
+        int size = count * pitch;
         if (size)
         {
-            FIO_SeekSkipFile(B.spill, (int64_t) B.place[k] * B.stride + first[k] * s->g.pitch, SEEK_SET);
+            FIO_SeekSkipFile(B.spill, (int64_t) B.place[k] * B.stride + first[k] * pitch, SEEK_SET);
             if (FIO_ReadFile(B.spill, buf, size) != size) return 0;
         }
         s->data[k] = CACHEABLE(buf);
@@ -360,10 +485,9 @@ static const char * render(int num, uint8_t * work, uint8_t * work2, int W, int 
 
     /* work: tiles, green, red, blue; work2: raw, JPEG planes */
     int band = PT_TILE_H * S * W;       /* pixels */
-    pt_init_mem(work);
     uint16_t * green = (uint16_t *)(work + ALIGN(PT_TILE_MEM, 64));
     B.out.raw = want_dng ? (uint16_t *) work2 : 0;
-    int8_t * planes = (int8_t *)(work2 + (want_dng ? band * 2 : 0));
+    uint8_t * planes = (uint8_t *)(work2 + (want_dng ? band * 2 : 0));
     if (want_jpeg)
     {
         B.out.green = green;
@@ -371,11 +495,13 @@ static const char * render(int num, uint8_t * work, uint8_t * work2, int W, int 
         B.out.rb[1] = green + band + band / 4;
         B.out.sharpen = ps_out_sharpen * 10;
         ps_color_init(&B.color, raw_info.color_matrix1, gain_r, gain_b, B.s.black, B.s.out_white);
+        ps_color_init_codes(&B.color, B.s.offset, B.s.white - B.s.black + B.s.offset);
         B.jpeg.out = jpg.buf;
         B.jpeg.orientation = c->orientation;
         ps_jpeg_begin(&B.jpeg, W, H, JPEG_QUALITY);
     }
 
+    pt_init_mem(&B.out, work);
     int row_size = W / 8 * 14, loaded = B.spill ? 0 : B.out.h;
     for (int y = 0; y < B.out.h; y += PT_TILE_H)
     {
@@ -397,15 +523,16 @@ static const char * render(int num, uint8_t * work, uint8_t * work2, int W, int 
             for (int i = 0; i < PT_TILE_H * S; i++)
             {
                 if (dng.used + row_size > WRITE_SIZE) ps_out_flush(&dng);
+                pt_decode_row(&B.s, B.out.raw + i * W, W);
                 ps_pack_line_dng(B.out.raw + i * W, W, dng.buf + dng.used);
                 dng.used += row_size;
             }
         if (want_jpeg)
             for (int Y = 0; Y < PT_TILE_H * S; Y += 16)
             {
-                int8_t * cb = planes + 16 * W, * cr = cb + 4 * W;
+                uint8_t * cb = planes + 16 * W, * cr = cb + 4 * W;
                 for (int i = 0; i < 16; i += 2)
-                    ps_color_rows(&B.color, green + (Y + i) * W, green + (Y + i + 1) * W,
+                    ps_color_codes(&B.color, green + (Y + i) * W, green + (Y + i + 1) * W,
                         B.out.rb[0] + (Y + i) / 2 * (W / 2), B.out.rb[1] + (Y + i) / 2 * (W / 2), W,
                         planes + i * W, planes + (i + 1) * W, cb + i / 2 * W / 2, cr + i / 2 * W / 2);
                 ps_jpeg_blocks(&jpg, &B.jpeg, planes, W);
@@ -436,6 +563,7 @@ static const char * fuse(const struct job * job)
     const char * msg = 0;
     struct memSuite * srm = 0, * shoot = 0;
     void * mem1 = 0, * mem2 = 0, * maps = 0;
+    uint8_t * first = 0, * packed_mem = 0;
     char spill_name[100];
     int num[PT_MAX_FRAMES];
     struct pt_set * s = &B.s;
@@ -464,7 +592,7 @@ static const char * fuse(const struct job * job)
         .x1 = c->x1, .y1 = c->y1, .x2 = c->x2, .y2 = c->y2,
         .cfa = 0x02010100,              /* RGGB, as in all Canon photos */
     };
-    B.frame_size = s->g.pitch * s->g.height;
+    B.frame_size = c->width * c->height;
     B.stride = ALIGN(B.frame_size, 512);
 
     /* small things first */
@@ -479,21 +607,31 @@ static const char * fuse(const struct job * job)
     void * reserve2 = fio_malloc(WRITE_SIZE);
     if (mem1 && mem2 && maps && reserve1 && reserve2)
     {
-        /* This kind of memory doesn't block the shutter button; the other kind does */
+        /* This kind of memory doesn't block the shutter button; the other kind does.
+         * One frame is needed with 14 bits, as it comes from the decoder; the last one stays there. */
         shoot = shoot_malloc_suite(0);
-        B.num_slots = ps_add_slots(shoot, B.slots, 0, s->n, B.frame_size);
-        if (!B.num_slots && !lens_info.job_state)
+        find_memory(shoot);
+        first = take(s->g.pitch * s->g.height);
+        if (!first && !lens_info.job_state)
         {
             srm = srm_malloc_suite(1);
-            B.num_slots = ps_add_slots(srm, B.slots, 0, 1, B.frame_size);
+            find_memory(srm);
+            first = take(s->g.pitch * s->g.height);
+        }
+        if (first)
+        {
+            int size = 0;
+            for (int k = 0; k < s->n; k++) size = MAX(size, (int) B.cr2[k].size);
+            packed_mem = take(size);
+            take_slots(s->n - 1);
         }
     }
     if (reserve1) fio_free(reserve1);
     if (reserve2) fio_free(reserve2);
-    if (!B.num_slots) { msg = "Not enough memory"; goto end; }
+    if (!first) { msg = "Not enough memory"; goto end; }
     uint8_t * work = CACHEABLE(mem1), * work2 = CACHEABLE(mem2);
 
-    int use_spill = B.num_slots < s->n;
+    int use_spill = B.num_slots < s->n - 1;
     int mpix = c->width * c->height / 32768 * S * S;                    /* 32K units */
     int need = (ps_out_format != 1 ? mpix * 7 / 4 : 0) + (ps_out_format != 0 ? mpix * 3 / 4 : 0) + 100;
     if (use_spill) need += B.stride / 32768 * s->n;
@@ -508,12 +646,12 @@ static const char * fuse(const struct job * job)
     int placed = 0;
     for (int k = 0; k < s->n; k++)
     {
-        uint8_t * slot = B.slots[use_spill ? 0 : placed];
-        uint8_t * frame = CACHEABLE(slot);
+        uint8_t * slot = use_spill || placed == B.num_slots ? first : B.slots[placed];
+        uint8_t * frame = CACHEABLE(first);
         B.frame = k;
         s->map[k].px = CACHEABLE((uint8_t *) maps + k * map_size);
 
-        int ok = decode(num[k], &B.cr2[k], frame, work2);
+        int ok = decode(num[k], &B.cr2[k], packed_mem, first, work2, work);
         if (stop()) { msg = ""; goto end; }
         if (ok)
         {
@@ -529,7 +667,8 @@ static const char * fuse(const struct job * job)
             if (k == 0) { msg = "Can't read the first photo"; goto end; }
             continue;
         }
-        s->data[k] = frame;
+        pt_encode(&s->g, frame, CACHEABLE(slot), B.lut);
+        s->data[k] = CACHEABLE(slot);
         s->first[k] = 0;
         s->lines[k] = s->g.height;
         if (use_spill)
@@ -545,6 +684,9 @@ static const char * fuse(const struct job * job)
 
     if (B.spill)
     {
+        /* all memory is free again */
+        reset_memory();
+        take_slots(used);
         FIO_CloseFile(B.spill);
         B.spill = FIO_OpenFile(spill_name, O_RDONLY | O_SYNC);
         if (!B.spill) { FIO_RemoveFile(spill_name); msg = "Error reading temporary file"; goto end; }
@@ -559,8 +701,9 @@ static const char * fuse(const struct job * job)
 
     if (!msg)
     {
-        if (ps_burst_extra)
-            for (int i = 1; i < job->count; i++)
+        /* one press, one photo; but only when it is safely on the card */
+        if (job->ours && !ps_save_all)
+            for (int i = 0; i < job->count; i++)
             {
                 char name[100];
                 cr2_name(name, sizeof(name), DCIM_WRAP(job->first + i), "CR2");
@@ -580,7 +723,7 @@ end:
         FIO_RemoveFile(spill_name);
     }
     /* don't leave dirty cache lines in memory that somebody else will use */
-    if (B.num_slots) ps_evict_cache(B.slots[0]);
+    if (mem1) ps_evict_cache(mem1);
     fio_free(B.buf);
     if (mem1) fio_free(mem1);
     if (mem2) fio_free(mem2);
@@ -620,7 +763,7 @@ static void fuse_task()
     if (manual && !num_jobs)
     {
         struct job j;
-        if (find_last_burst(&j)) add_job(j.first, j.count);
+        if (find_last_burst(&j)) add_job(j.first, j.count, 0);
         else NotifyBox(3000, "The last photo is not part of a raw burst");
     }
 

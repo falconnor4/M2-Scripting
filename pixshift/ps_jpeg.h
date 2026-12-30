@@ -10,6 +10,9 @@ struct ps_color
     int wb[3];                  /* Q12 gains incl. normalization to 0..16383 */
     int m[3][3];                /* Q12 camera -> sRGB */
     uint8_t curve[4096];
+    /* for square roots, see ps_color_codes */
+    int sub[3], sq[3];
+    uint8_t tone[2048];
 };
 
 /* matrix: 9 signed rationals, XYZ -> camera, as in DNG */
@@ -26,26 +29,28 @@ struct ps_jpeg
     uint8_t * out;                      /* where the next byte goes */
     int orientation;                    /* as in EXIF; set before ps_jpeg_begin, 0 = none */
     uint32_t bits;
-    int nbits;
+    int nbits;                          /* still free */
     int dc[3];
     uint8_t q[2][64];                   /* natural order */
-    uint32_t rq[2][64];                 /* reciprocals */
-    uint16_t code[2][2][256];           /* [dc/ac][luma/chroma] */
-    uint8_t size[2][2][256];
+    struct ps_zz { int32_t pos, rq; } zz[2][65];    /* zigzag order: where it is, 1 / quantizer */
+    uint32_t huff[2][2][256];           /* [dc/ac][luma/chroma] */
 };
 
 /* These write to j->out; the caller empties the buffer between calls. */
 void ps_jpeg_begin(struct ps_jpeg * j, int width, int height, int quality);
-void ps_jpeg_mcu(struct ps_jpeg * j, int16_t y[4][64], int16_t cb[64], int16_t cr[64]);
+/* y: 16 lines of width pixels, cb and cr: 8 lines of width / 2; width is a multiple of 16, pointers of 4 */
+void ps_jpeg_mcu(struct ps_jpeg * j, const uint8_t * y, const uint8_t * cb, const uint8_t * cr, int width);
 void ps_jpeg_end(struct ps_jpeg * j);
 
-/* Two rows of green (2x) and one of red and blue (1x) -> Y, Cb, Cr (level shifted) */
+/* Two rows of green (2x) and one of red and blue (1x) -> Y, Cb, Cr */
 void ps_color_rows(const struct ps_color * c, const uint16_t * g0, const uint16_t * g1,
                    const uint16_t * r, const uint16_t * b, int width,
-                   int8_t * y0, int8_t * y1, int8_t * cb, int8_t * cr);
+                   uint8_t * y0, uint8_t * y1, uint8_t * cb, uint8_t * cr);
 
-/* one row of 16x16 MCUs; y: 16 lines, cb/cr: 8 lines */
-void ps_jpeg_get_mcu(const int8_t * y, const int8_t * cb, const int8_t * cr, int width, int x,
-                     int16_t oy[4][64], int16_t ocb[64], int16_t ocr[64]);
+/* The same for output of pt_render_band (square roots). Faster */
+void ps_color_init_codes(struct ps_color * c, int offset, int range /* of levels, including offset */);   /* after ps_color_init */
+void ps_color_codes(const struct ps_color * c, const uint16_t * g0, const uint16_t * g1,
+                    const uint16_t * r, const uint16_t * b, int width,
+                    uint8_t * y0, uint8_t * y1, uint8_t * cb, uint8_t * cr);
 
 #endif

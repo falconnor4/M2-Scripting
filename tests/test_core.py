@@ -9,7 +9,7 @@ import numpy as np
 here = os.path.dirname(os.path.abspath(__file__))
 tmp = tempfile.mkdtemp()
 so = os.path.join(tmp, "core.so")
-subprocess.check_call(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-ffast-math",
+subprocess.check_call(["gcc", "-O2", "-fno-strict-aliasing", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-ffast-math",
                        "-o", so] + [os.path.join(here, "../pixshift", f) for f in ("ps_core.c", "ps_jpeg.c")])
 L = C.CDLL(so)
 
@@ -36,10 +36,10 @@ class DngInfo(C.Structure):
     _fields_ = [(n, C.c_int) for n in "width height black white cfa".split()] + \
                [("cm", C.c_void_p), ("gr", C.c_int), ("gb", C.c_int), ("model", C.c_char_p)] + [(n, C.c_int) for n in "iso shutter ap focal".split()]
 class Color(C.Structure):
-    _fields_ = [("black", C.c_int), ("range", C.c_int), ("wb", C.c_int * 3), ("m", C.c_int * 9), ("curve", C.c_uint8 * 4096)]
+    _fields_ = [("black", C.c_int), ("range", C.c_int), ("wb", C.c_int * 3), ("m", C.c_int * 9), ("curve", C.c_uint8 * 4096), ("sqrt", C.c_int * 6), ("tone", C.c_uint8 * 2048)]
 class Jpeg(C.Structure):
-    _fields_ = [("out", C.c_void_p), ("bits", C.c_uint32), ("nbits", C.c_int), ("dc", C.c_int * 3), ("q", C.c_uint8 * 128),
-                ("rq", C.c_uint32 * 128), ("code", C.c_uint16 * 1024), ("size", C.c_uint8 * 1024)]
+    _fields_ = [("out", C.c_void_p), ("orientation", C.c_int), ("bits", C.c_uint32), ("nbits", C.c_int), ("dc", C.c_int * 3), ("q", C.c_uint8 * 128),
+                ("zz", C.c_int32 * 260), ("huff", C.c_uint32 * 1024)]
 CM = (C.c_int32 * 18)(6602, 10000, -841, 10000, -939, 10000, -4472, 10000, 12458, 10000, 2247, 10000, -975, 10000, 2039, 10000, 6148, 10000)
 for f in (L.ps_render_row, L.ps_render_green, L.ps_render_rb): f.restype = C.POINTER(C.c_uint16)
 
@@ -144,8 +144,7 @@ def make_jpeg(g, area, mot, bufs, sharpen, gains, quality=92):
     col = Color(); L.ps_color_init(C.byref(col), CM, gains[0], gains[1], BLACK, BLACK + 10000)
     j = Jpeg(); buf = C.create_string_buffer(w * h * 3 + 65536); j.out = C.addressof(buf)
     L.ps_jpeg_begin(C.byref(j), w, h, quality); assert j.out - C.addressof(buf) < 1024
-    yp = (C.c_int8 * (w * 16))(); cb = (C.c_int8 * (w * 4))(); cr = (C.c_int8 * (w * 4))()
-    oy = (C.c_int16 * 256)(); ob = (C.c_int16 * 64)(); oc = (C.c_int16 * 64)()
+    yp = (C.c_uint8 * (w * 16))(); cb = (C.c_uint8 * (w * 4))(); cr = (C.c_uint8 * (w * 4))()
     band = -1
     for y in range(0, h, 16):
         for i in range(0, 16, 2):
@@ -157,8 +156,7 @@ def make_jpeg(g, area, mot, bufs, sharpen, gains, quality=92):
             R = L.ps_render_rb(C.byref(r), C.byref(jp), 0, (y + i) // 2); B = L.ps_render_rb(C.byref(r), C.byref(jp), 1, (y + i) // 2)
             L.ps_color_rows(C.byref(col), g0, g1, R, B, w, C.byref(yp, i * w), C.byref(yp, (i + 1) * w), C.byref(cb, i // 2 * w // 2), C.byref(cr, i // 2 * w // 2))
         for x in range(0, w, 16):
-            L.ps_jpeg_get_mcu(yp, cb, cr, w, x, oy, ob, oc)
-            before = j.out; L.ps_jpeg_mcu(C.byref(j), oy, ob, oc); assert j.out - before < 4096
+            before = j.out; L.ps_jpeg_mcu(C.byref(j), C.byref(yp, x), C.byref(cb, x // 2), C.byref(cr, x // 2), w); assert j.out - before < 4096
     L.ps_jpeg_end(C.byref(j))
     return buf.raw[:j.out - C.addressof(buf)]
 
