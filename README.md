@@ -48,7 +48,10 @@ sample. Under 0.5 px is good; near 1 px means the lens hardly moved.
     ./build.sh /path/to/magic-lantern-source   # needs gcc-arm-none-eabi, docutils
     tests/run_tests.sh                         # needs numpy; rawpy and qemu-arm optional
 
-Build against the source of the Magic Lantern version on your card. Copy
+Build against the source of the Magic Lantern version on your card: the module
+API is version 7 in the older `crop_rec_4k` tree and 8 in
+`magiclantern_simplified`, and the module compiles with both. Older trees also
+need Python 2 and Mercurial. Copy
 `out/pixshift.mo` to `ML/MODULES`, then enable it in the Modules menu.
 
 Simulated results (PSNR against the true 2x image, mean of 3 runs):

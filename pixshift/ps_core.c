@@ -176,12 +176,12 @@ static uint32_t sad_2d(const struct ps_cells * r, const struct ps_cells * c, int
     return sad;
 }
 
-/* scale so that everything fits a float without 64-bit helper functions */
+/* only uses the int32 -> float helper, which any ML core exports to modules */
 static float i64f(int64_t v)
 {
     int neg = v < 0;
     uint64_t u = neg ? -v : v;
-    float f = (float)(uint32_t)(u >> 32) * 4294967296.0f + (float)(uint32_t) u;
+    float f = (float)(int32_t)(u >> 31) * 2147483648.0f + (float)(int32_t)(u & 0x7FFFFFFF);
     return neg ? -f : f;
 }
 
@@ -446,7 +446,7 @@ int ps_make_plan(const struct ps_geom * g, const struct ps_shift * s, int n, int
         }
         t[0].w += 8192 - sum;
     }
-    plan->noise_pct = isqrt((uint32_t)(noise * (10000.0f / 16)));
+    plan->noise_pct = isqrt((int32_t)(noise * (10000.0f / 16)));
 
     /* area covered by all frames */
     int m = 0;
