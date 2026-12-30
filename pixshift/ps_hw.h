@@ -10,6 +10,9 @@ int ps_hw_ready(void);
  * Returns 0 if it didn't work; check the result anyway, with ps_cr2_check. */
 int ps_hw_decode(const struct ps_cr2 * c, void * src, void * dst);
 
+/* Photos taken, but not completely saved yet; -1 if we can't know */
+int ps_hw_unsaved(void);
+
 /* JPEG encoder. LiveView needs the same hardware, so it must be paused.
  * yuv: UYVY, U and V signed; everything uncached, aligned to 64 bytes. Width must
  * be a multiple of 16, height of 8. The result is a complete file, 4:2:2. */

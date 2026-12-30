@@ -37,8 +37,7 @@ void ps_jpeg_flush(struct ps_output * o, struct ps_jpeg * j);
 void ps_jpeg_blocks(struct ps_output * o, struct ps_jpeg * j, const uint8_t * planes, int W);
 
 /* burst.c: photos, handheld */
-enum { PS_BURST_OFF, PS_BURST_AUTO, PS_BURST_MANUAL };
-extern int ps_burst_mode, ps_burst_frames, ps_burst_size, ps_save_all, ps_burst_hw;     /* menu */
+extern int ps_burst_mode, ps_burst_later, ps_burst_frames, ps_burst_size, ps_save_all, ps_burst_hw;     /* menu */
 extern volatile int ps_burst_fusing;
 extern int ps_out_format, ps_out_sharpen;     /* 0 = DNG, 1 = JPEG, 2 = both; 0 ... 10 */
 void ps_burst_poll(void);                  /* from shoot task */

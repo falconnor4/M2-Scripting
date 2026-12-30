@@ -58,6 +58,29 @@ static int wait_for_hardware(uint32_t entry, const volatile uint32_t * busy)
     return 1;
 }
 
+/* Canon's own count (./Job/Job.c); it says "Job Done" when this gets to 0. The job state
+ * property is not enough: it can be 0 while there are still photos to be saved. */
+#define JOBS        0x93D28             /* [8] = unfinished photos */
+#define JOBS_CODE   0xFF22BD74          /* the code that counts down */
+#define JOBS_CODE_2 0xFF22BD7C
+#define JOBS_CODE_3 0xFF22BD80
+#define JOBS_PTR    0xFF22C004
+
+int ps_hw_unsaved(void)
+{
+    static int ready = -1;
+    if (ready < 0)
+    {
+        static const uint32_t code[][2] = {
+            {JOBS_CODE, 0xE5970020}, {JOBS_CODE_2, 0xE2400001}, {JOBS_CODE_3, 0xE5870020}, {JOBS_PTR, JOBS},
+        };
+        ready = check_code(code, COUNT(code));
+    }
+    if (!ready) return -1;
+    int n = ((volatile uint32_t *) JOBS)[8];
+    return n >= 0 && n < 1000 ? n : -1;
+}
+
 int ps_hw_ready(void)
 {
     static int ready = -1;

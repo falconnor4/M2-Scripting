@@ -26,6 +26,8 @@
 #include "ps_hw.h"
 
 #define IDLE_MS       5000              /* start working after this long */
+#define SAVED_MS      1500              /* everything on the card, and nothing new for this long */
+#define SAVE_LIMIT_MS 30000             /* no progress at all */
 #define MAX_JOBS      8
 #define STAGING       2048
 #define MAX_PIECES    32
@@ -42,6 +44,7 @@ static volatile int num_jobs = 0;
 static volatile int photo_started = 0;
 static volatile int shots = 0;          /* since the camera was last idle */
 static volatile int step_aside = 0;
+static int stuck = 0;                   /* camera didn't finish saving: do nothing at all until it has */
 static int manual = 0;                  /* user is waiting for the result */
 
 /* ---------------------------------------------------------- taking photos */
@@ -68,17 +71,22 @@ static void log_save()
     fio_free(buf);
 }
 
-#define LOG(fmt, ...) do { \
+#define LOG(fmt, ...) do { LOG_LATER(fmt, ## __VA_ARGS__); log_save(); } while (0)
+/* without touching the card, which may be in use */
+#define LOG_LATER(fmt, ...) do { \
         if (log_len < (int) sizeof(log_text) - 100) \
             log_len += snprintf(log_text + log_len, 100, "%d.%03d " fmt "\n", get_ms_clock() / 1000, get_ms_clock() % 1000, ## __VA_ARGS__); \
         log_len = MIN(log_len, (int) sizeof(log_text) - 1); \
-        log_save(); \
     } while (0)
+
+/* Canon needs memory for photos until they are on the card. Taking it away meanwhile
+ * can block the camera for good, so make sure that there is nothing left to do. */
+static int saving() { return lens_info.job_state || ps_hw_unsaved() > 0; }
 
 /* The camera wants its memory and CPU back; returns the reason */
 static int busy()
 {
-    return get_halfshutter_pressed() ? 1 : lens_info.job_state ? 2 : RECORDING ? 3
+    return get_halfshutter_pressed() ? 1 : saving() ? 2 : RECORDING ? 3
         : is_movie_mode() ? 4 : gui_state == GUISTATE_PLAYMENU ? 5 : ml_shutdown_requested ? 6 : 0;
 }
 
@@ -143,17 +151,37 @@ static void hold_shutter(int before, int target)
     lens_cleanup_af();
 }
 
+/* Returns 0 if the camera doesn't get any further. */
+static int wait_until_saved(int before)
+{
+    int last = -1;
+    for (int quiet = 0; quiet < SAVE_LIMIT_MS; quiet += 50)
+    {
+        if (ml_shutdown_requested) return 0;
+        int left = ps_hw_unsaved(), files = files_since(before);
+        int now = files * 10000 + (left & 0xFF) * 32 + (lens_info.job_state & 31);
+        if (now != last) quiet = 0;
+        last = now;
+        /* without Canon's count: every shot must have become a file */
+        if (!saving() && files && (left == 0 || files >= shots) && quiet >= SAVED_MS) return 1;
+        if (!gui_menu_shown() && quiet % 500 == 0)
+            bmp_printf(FONT_MED, 0, 60, "Pixel shift: saving, %d done, %d left      ", files, MAX(left, 0));
+        msleep(50);
+    }
+    return 0;
+}
+
 /* The user has just taken a photo; file number was "before" until then */
 static void take_the_rest(int before)
 {
     int target = ps_burst_frames;
+    int old_drive = -1;
 
     /* user may be taking a burst already */
     while (get_halfshutter_pressed() && taken_since(before) < target && !ml_shutdown_requested) msleep(20);
 
     if (taken_since(before) < target)
     {
-        int old_drive = -1;
         if (!is_continuous_drive())
         {
             old_drive = drive_mode;
@@ -164,21 +192,19 @@ static void take_the_rest(int before)
         /* one by one, if that's not possible */
         for (int i = target - MAX(taken_since(before), 1); i > 0 && !ml_shutdown_requested; i--)
             take_a_pic(AF_DISABLE);
-        if (old_drive >= 0) lens_set_drivemode(old_drive);
     }
     beep();                             /* camera may be moved now */
+    LOG_LATER("burst: %d wanted, %d job states, %d files, %d unsaved", target, shots, files_since(before), ps_hw_unsaved());
 
-    /* wait until everything is saved */
-    int f = last_file();
-    for (int quiet = 0, t = 0; quiet < 1000 && t < 60000 && !ml_shutdown_requested; t += 50, quiet += 50)
-    {
-        msleep(50);
-        if (lens_info.job_state || last_file() != f) quiet = 0;
-        f = last_file();
-    }
+    /* nothing else may happen until everything is saved */
+    int ok = wait_until_saved(before);
+    if (old_drive >= 0) lens_set_drivemode(old_drive);
 
     int count = MIN(files_since(before), PT_MAX_FRAMES);
-    if (count < 2) NotifyBox(3000, "Pixel shift: no burst (%d photo)", count);
+    LOG_LATER("saved: %s, %d files, %d unsaved, job state %d", ok ? "yes" : "NO", count, ps_hw_unsaved(), lens_info.job_state);
+    stuck = !ok;
+    if (!ok) NotifyBox(10000, "Camera is stuck while saving (%d left)\nPixel shift will leave these photos alone", ps_hw_unsaved());
+    else if (count < 2) NotifyBox(3000, "Pixel shift: no burst (%d photo)", count);
     else add_job(DCIM_WRAP(before + 1), count, 1);
 }
 
@@ -191,6 +217,16 @@ void ps_burst_poll(void)
     int now = get_ms_clock();
 
     if (known < 0) known = last_file();
+
+    if (stuck)
+    {
+        /* when it goes on after all, that's not a new photo */
+        photo_started = shots = 0;
+        known = last_file();
+        idle_since = now;
+        if (!saving() && ps_hw_unsaved() == 0) stuck = 0;
+        return;
+    }
 
     if (photo_started && !ps_running && ps_burst_mode && mode_ok())
     {
@@ -207,7 +243,7 @@ void ps_burst_poll(void)
     }
 
     if (busy() || ps_running || gui_menu_shown()) idle_since = now;
-    else if (num_jobs && ps_burst_mode == PS_BURST_AUTO && now - idle_since > IDLE_MS)
+    else if (num_jobs && !ps_burst_later && now - idle_since > IDLE_MS)
     {
         idle_since = now;
         task_create("pixshift_fuse", 0x1e, 0x8000, fuse_task, (void *) 0);
@@ -597,7 +633,7 @@ static const char * render(int num, uint8_t * work, uint8_t * work2, int W, int 
     {
         msg = "";
         if (stop()) goto end;
-        ps_progress("fusing", y * 100 / B.out.h);
+        ps_progress("combining", y * 100 / B.out.h);
 
         if (y >= loaded)
         {
@@ -688,7 +724,7 @@ static const char * fuse(const struct job * job)
         s->n++;
     }
     LOG("job %d+%d: %d raw, %dx%d", job->first, job->count, s->n, B.cr2[0].width, B.cr2[0].height);
-    if (s->n < 2) { msg = "No raw photos (CR2) found to fuse"; goto end; }
+    if (s->n < 2) { msg = "No raw photos (CR2) found"; goto end; }
     B.frames = s->n;
 
     const struct ps_cr2 * c = &B.cr2[0];
@@ -714,6 +750,7 @@ static const char * fuse(const struct job * job)
     {
         /* This kind of memory doesn't block the shutter button; the other kind does.
          * One frame is needed with 14 bits, as it comes from the decoder; the last one stays there. */
+        if (stop()) { fio_free(reserve1); fio_free(reserve2); msg = ""; goto end; }
         shoot = shoot_malloc_suite(0);
         find_memory(shoot);
         first = take(s->g.pitch * s->g.height);
@@ -846,7 +883,7 @@ static const char * fuse(const struct job * job)
                 if (is_file(name)) FIO_RemoveFile(name);
             }
         /* +: with the camera's hardware */
-        NotifyBox(10000, "PSH_%04d: %dx%d, %d MP\n%d of %d photos, from %s%04d\nread%s %ds, fuse%s %ds",
+        NotifyBox(10000, "PSH_%04d: %dx%d, %d MP\n%d of %d photos, from %s%04d\nread%s %ds, combine%s %ds",
             out_num, W, H, W / 100 * H / 10000, used, s->n, get_file_prefix(), num[0],
             hw_reads == s->n ? "+" : "", (t1 - t0) / 1000, hj.on ? "+" : "", (t2 - t1) / 1000);
     }
@@ -919,14 +956,14 @@ static void fuse_task()
         stop_reason = 0;
         const char * msg = fuse(&j);
         LOG("end: %s, stop reason %d", !msg ? "ok" : msg[0] ? msg : "interrupted", stop_reason);
-        if (ps_abort_req) msg = "Pixel shift cancelled\n(menu: Fuse last burst)";
+        if (ps_abort_req) msg = "Pixel shift cancelled\nMenu: More options > Combine last burst";
         else if (msg && !msg[0])
         {
             /* the camera is needed for something else; starts again later */
             if (manual) NotifyBox(3000, "Pixel shift interrupted");
             /* reasons other than the user or a new photo might be there forever */
             if (stop_reason == 1 || stop_reason == 7 || ++jobs[0].tries < MAX_TRIES) break;
-            snprintf(stopped, sizeof(stopped), "Pixel shift gave up (reason %d)\nPhotos are kept. Menu: Fuse last burst", stop_reason);
+            snprintf(stopped, sizeof(stopped), "Pixel shift gave up (reason %d)\nPhotos are kept", stop_reason);
             msg = stopped;
         }
 

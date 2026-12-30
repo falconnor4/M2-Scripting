@@ -108,7 +108,8 @@ static struct memSuite * suite(int n)
 }
 static void free_suite(struct memSuite * s) { while (s->first) { struct memChunk * c = s->first; s->first = c->next; free(c->p); free(c); } free(s); allocs--; }
 struct memSuite * srm_malloc_suite(int n) { (void) n; CHECK(!menu_video); return suite(slots_srm); }
-struct memSuite * shoot_malloc_suite(size_t n) { (void) n; return suite(slots_shoot); }
+static int must_be_saved(void);
+struct memSuite * shoot_malloc_suite(size_t n) { (void) n; CHECK(must_be_saved()); return suite(slots_shoot); }
 void srm_free_suite(struct memSuite * s) { free_suite(s); }
 void shoot_free_suite(struct memSuite * s) { free_suite(s); }
 struct memChunk * GetFirstChunkFromSuite(struct memSuite * s) { return s->first; }
@@ -265,10 +266,13 @@ void task_create(const char * n, int p, int st, void * f, void * a) { (void) n; 
 static void job_state(uint32_t v) { lens_info.job_state = v; prop_PROP_LAST_JOB_STATE(0, 0, &v, 4); }
 static void shoot(void) { CHECK(!ps_burst_fusing); if (lens_info.job_state == 3) job_state(2); shots++; busy_until = MAX(busy_until, clock_ms) + 400; job_state(3); }
 /* files arrive some time after the shot */
+static int jam, sleepy;
 static void photo_step(void)
 {
     if (!photo_dir) return;
     if (sw2_state && drive_mode == 1 && clock_ms >= next_shot) { CHECK(af_off); shoot(); next_shot = clock_ms + 250; }
+    if (jam && saved >= jam) { if (lens_info.job_state) job_state(0); return; }
+    if (sleepy && saved == 2 && clock_ms < sleepy) { if (lens_info.job_state) job_state(0); return; }
     if (saved == shots || clock_ms < busy_until - (shots - saved - 1) * 400) return;
     char name[200]; static uint8_t tmp[4096]; int n;
     snprintf(name, sizeof(name), "%s/%d.cr2", photo_dir, saved % 8);
@@ -281,13 +285,16 @@ static void photo_step(void)
     FIO_CloseFile(f); fclose(in);
     job_state(saved == shots ? 0 : 2);
 }
+/* Canon's count of unfinished photos; jam: the camera stops saving after so many */
+static int jam, no_count, sleepy;
+int ps_hw_unsaved(void) { return no_count ? -1 : shots - saved; }
 int take_a_pic(int af) { (void) af; CHECK(!half); shoot(); while (saved < shots) msleep(10); return 0; }
 static void burst_shown(const char * b)
 {
     int p;
     CHECK(!menu_open);
     if (stuck) gui_state = GUISTATE_PLAYMENU;
-    if (sscanf(b, "Pixel shift: fusing %d", &p) != 1) p = -1;
+    if (sscanf(b, "Pixel shift: combining %d", &p) != 1) p = -1;
     if (touch_at && p >= touch_at) { half = 1; touch_at = 0; }
     if (cancel_at && p >= cancel_at) { CHECK(pixshift_keypress(MODULE_KEY_PLAY) == 1); CHECK(pixshift_keypress(MODULE_KEY_MENU) == 0); cancel_at = 0; }
 }
@@ -303,6 +310,7 @@ static void tidy(const char * title)
 }
 #define OUT(n, e) is_file("B:/DCIM/100CANON/PSH_000" #n "." e)
 
+static int must_be_saved(void) { return !photo_dir || shots == saved; }
 static int count_files(void) { int n = 0; for (int i = 0; i < FILES; i++) n += files[i].name[0] && !strstr(files[i].name, ".LOG"); return n; }
 static int same(const char * a, const char * b)
 {
@@ -325,12 +333,12 @@ static void photo_tests(const char * dir)
 {
     photo_dir = dir; clear_card(); card_free = 0x7fffffff; clock_ms = 0; chunk_size = 2200000;
     slots_shoot = 8; slots_srm = 0; ps_out_format = 2; cfg_sources = 0; last_msg[0] = 0;
-    ps_burst_mode = PS_BURST_OFF; ps_burst_poll();
+    ps_burst_size = 1; ps_burst_mode = 0; ps_burst_poll();
     shoot(); user_waits(20000);
     CHECK(shots == 1 && photos() == 1); tidy("switched off");
 
     /* one photo -> burst -> picture, without doing anything else; file numbers wrap around */
-    clear_card(); shots = saved = 0; ps_burst_mode = PS_BURST_AUTO; ps_save_all = 1;
+    clear_card(); shots = saved = 0; ps_burst_mode = 1, ps_burst_later = 0; ps_save_all = 1;
     shoot(); user_waits(30000);
     CHECK(photos() >= 6 && photos() <= 7 && OUT(1, "DNG") && OUT(1, "JPG") && !OUT(2, "DNG")); tidy("one photo, all shots saved");
     dump("B:/DCIM/100CANON/PSH_0001.DNG", dir); dump("B:/DCIM/100CANON/PSH_0001.JPG", dir);
@@ -382,8 +390,24 @@ static void photo_tests(const char * dir)
     CHECK(!OUT(1, "JPG") && photos() == 3 && ps_burst_waiting() == 0 && strstr(last_msg, "reason 5")); tidy("always busy"); gui_state = 0;
     dump("ML/SETTINGS/PSHIFT.LOG", dir);
 
+    /* The camera pauses while saving, job state says idle: must wait until all are there.
+     * Then the same without Canon's count */
+    for (no_count = 0; no_count < 2; no_count++)
+    {
+        clear_card(); shots = saved = 0; sleepy = clock_ms + 15000; shoot(); user_waits(60000);
+        CHECK(shots == 3 && OUT(1, "JPG") && count_files() == 1); tidy("slow card"); sleepy = 0;
+
+        /* it never finishes: hands off (memory is checked in shoot_malloc_suite) */
+        clear_card(); shots = saved = 0; jam = 1; shoot(); user_waits(90000);
+        CHECK(!OUT(1, "JPG") && photos() == 1 && ps_burst_waiting() == 0 && strstr(last_msg, "stuck")); tidy("stuck while saving"); jam = 0;
+        /* it goes on after all: that's not a new photo */
+        int s = shots; user_waits(20000); CHECK(shots == s && photos() == s && ps_burst_waiting() == 0);
+        if (no_count) { no_count = 0; user_waits(100); no_count = 1; }
+    }
+    no_count = 0;
+
     /* fuse on demand only; cancel */
-    clear_card(); shots = saved = 0; ps_burst_mode = PS_BURST_MANUAL; ps_out_format = 1;
+    clear_card(); shots = saved = 0; ps_burst_later = 1; ps_out_format = 1;
     shoot(); user_waits(30000);
     CHECK(!OUT(1, "JPG") && ps_burst_waiting() == 1);
     int before = photos();
@@ -399,7 +423,7 @@ static void photo_tests(const char * dir)
     f->size /= 2; ps_burst_fuse_now(); CHECK(OUT(3, "JPG") && ps_burst_hw); tidy("damaged photo in the middle");
     shoot(); while (saved < shots) msleep(50);
     clear_card(); ps_burst_fuse_now(); tidy("nothing to do");
-    shots = saved = 0; pic_quality = 0x3010000; ps_burst_mode = PS_BURST_AUTO; shoot(); user_waits(20000);
+    shots = saved = 0; pic_quality = 0x3010000; ps_burst_mode = 1, ps_burst_later = 0; shoot(); user_waits(20000);
     CHECK(shots == 1); tidy("JPEG only");
 }
 

@@ -9,10 +9,13 @@ with less noise, cleaner colour and up to twice the width and height
 (**72 MP** instead of 18). Hands never hold still, and that is what makes it
 work: each photo samples the scene at slightly different points.
 
-**Status: not yet run on a camera.** The image processing is tested on a
-computer and under ARM emulation. The camera-side code runs against a simulated
-camera (shutter, card, memory, menus), which is only as good as its assumptions.
-Try it on unimportant photos first.
+**Status: experimental.** The first try on a camera ended with Canon's firmware
+stuck while saving the burst; the battery had to be removed and some shots were
+lost. The module now waits until Canon's own count of unsaved photos is zero before it
+uses any memory, which is the likely cause, but that has not been confirmed on a
+camera yet. The image processing is tested on a computer and under ARM emulation, the
+rest against a simulated camera. Try it on unimportant photos, with a card that holds
+nothing else you need.
 
 ### Use
 
@@ -22,27 +25,36 @@ Try it on unimportant photos first.
 3. *Shoot > Pixel shift*: ON. This is remembered.
 4. Take a photo, in any photo mode, manual or automatic. Hold still until the
    beep.
-5. Five seconds after you stop using the camera, it starts fusing; progress is
-   shown at the top. The result is `PSH_0001.JPG` (and/or `.DNG`), next to your
+5. The top of the screen shows how many shots are still being saved. Five seconds
+   after the last one it starts fusing. The result is `PSH_0001.JPG` (and/or `.DNG`), next to your
    photos. **Half-press the shutter to interrupt it** at any time and shoot; it
    starts again later. MENU cancels.
 
 | Setting | |
 |---|---|
-| Every photo | *ON, fuse later* only takes the bursts; use *Fuse last burst* when it suits you |
-| Frames per photo | 4 is fast, 6 is good, 8 is slightly better |
-| Output size | 72 MP, or 18 MP, which takes about a third to half of the time |
-| File format | JPEG, DNG or both |
-| Save all shots | OFF (default): only the finished photo is kept. ON: also the shots it is made of |
-| Camera hardware | ON: Canon's own hardware decodes the raw photos and encodes the JPEG. The screen is blank meanwhile, as LiveView needs the same hardware |
+| Pixel shift | ON or OFF |
+| Size | 18 MP (fast), or 72 MP (slow) |
+| Save as | JPEG, RAW (a DNG file) or both |
+
+*More options* has what normally needs no change:
+
+| Setting | |
+|---|---|
+| Keep all shots | OFF: only the finished photo is kept. ON: also the shots it is made of |
+| Shots per photo | 4 is fast, 6 is good, 8 is slightly better |
+| Sharpening | For JPEG |
+| Combine later | ON: only takes the bursts; use *Combine last burst* when it suits you |
+| Combine last burst | Do it now, or try again |
+| Use Canon hardware | Canon's own hardware decodes the raw photos and encodes the JPEG. The screen is blank meanwhile, as LiveView needs the same hardware |
+| Tripod mode | See below |
 
 **One press gives one photo.** The shots of a burst (CR2, and JPG if there are
-any) are deleted once the result is safely written. With *File format* on JPEG,
-that means no raw file is left: choose DNG or both if you want one. The shots stay
-if fusing fails or is cancelled, and *Fuse last burst* never deletes photos it
+any) are deleted once the result is safely written. With *Save as* on JPEG,
+that means no raw file is left: choose RAW or both if you want one. The shots stay
+if fusing fails or is cancelled, and *Combine last burst* never deletes photos it
 found by itself.
 
-Bursts not yet fused are forgotten when the camera is switched off, but *Fuse
+Bursts not yet fused are forgotten when the camera is switched off, but *Combine
 last burst* finds the last one on the card.
 
 **Speed.** The burst should take a second or two. Fusing 6
@@ -51,7 +63,8 @@ These are estimates from counted instructions, not measured on a camera; the
 message at the end shows the real times, with a + where Canon's hardware was used.
 
 **If it doesn't work**, `ML/SETTINGS/PSHIFT.LOG` on the card says what happened. After
-three interruptions by something other than you, it gives up and keeps the photos.
+three interruptions by something other than you, it gives up and keeps the photos. If
+the camera doesn't finish saving a burst, the module leaves it alone and says so.
 
 Not used in movie mode, bulb, Handheld Night Scene, HDR Backlight Control, with
 exposures longer than 1 second, or together with ML's intervalometer or HDR
@@ -68,7 +81,7 @@ autofocus is moved off the shutter button; both are restored afterwards.
    differ by a plain shift, so a few integer filters are enough.
 4. Tiles where something has moved are taken from the reference only.
 
-### Tripod, LiveView mode
+### Tripod mode
 
 Uses 16 to 32 silent raw LiveView frames, moved by the lens stabilizer, instead
 of photos.
@@ -93,7 +106,7 @@ To use it:
 3. **Tripod**, or the camera resting on something solid, and a still subject.
    Lens with IS switched on. Not handheld: this mode only corrects shifts.
 4. For 16 frames, leave 700 MB free on the card (1.3 GB for 32).
-5. *Shoot > Pixel shift > Tripod, LiveView > Take picture*. SET, MENU or PLAY cancels. The first
+5. *Shoot > Pixel shift > More options > Tripod mode > Take picture*. SET, MENU or PLAY cancels. The first
    beep means that capture is done and the camera may be moved; keep it switched
    on until the second one.
 

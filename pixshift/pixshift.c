@@ -39,9 +39,10 @@ static CONFIG_INT("pixshift.delay", cfg_delay, 2);
 static CONFIG_INT("pixshift.sources", cfg_sources, 0);
 CONFIG_INT("pixshift.format", ps_out_format, 1);
 CONFIG_INT("pixshift.sharpen", ps_out_sharpen, 5);
-CONFIG_INT("pixshift.burst", ps_burst_mode, PS_BURST_OFF);
+CONFIG_INT("pixshift.burst", ps_burst_mode, 0);
+CONFIG_INT("pixshift.burst.later", ps_burst_later, 0);
 CONFIG_INT("pixshift.burst.frames", ps_burst_frames, 6);
-CONFIG_INT("pixshift.burst.size", ps_burst_size, 1);
+CONFIG_INT("pixshift.burst.size", ps_burst_size, 0);
 CONFIG_INT("pixshift.burst.save.all", ps_save_all, 0);
 CONFIG_INT("pixshift.burst.hw", ps_burst_hw, 1);
 #define WANT_DNG  (ps_out_format != 1)
@@ -734,7 +735,7 @@ static MENU_UPDATE_FUNC(fuse_update)
 static MENU_UPDATE_FUNC(start_update)
 {
     if (ps_running && !ps_burst_fusing)
-        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Already ps_running.");
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Already running.");
     else if (!lv)
         MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Requires LiveView.");
     else if (!is_manual_focus())
@@ -752,133 +753,145 @@ static MENU_UPDATE_FUNC(main_update)
             * (raw_info.active_area.y2 - raw_info.active_area.y1) / 100 * PS_SCALE * PS_SCALE / 100);
 }
 
+/* everything that normally doesn't need to be changed */
+static struct menu_entry pixshift_more[] =
+{
+    {
+        .name = "Keep all shots",
+        .priv = &ps_save_all,
+        .max = 1,
+        .help = "OFF: only the finished photo stays on the card.",
+        .help2 = "ON: also the shots it is made of.",
+    },
+    {
+        .name = "Shots per photo",
+        .priv = &ps_burst_frames,
+        .min = 2,
+        .max = 16,
+        .help = "Fewer is faster, more is cleaner. 6 is a good choice.",
+    },
+    {
+        .name = "Sharpening",
+        .priv = &ps_out_sharpen,
+        .max = 10,
+        .help = "For JPEG only.",
+    },
+    {
+        .name = "Combine later",
+        .priv = &ps_burst_later,
+        .max = 1,
+        .help = "ON: only take the shots, combine them when you tell it to.",
+    },
+    {
+        .name = "Combine last burst",
+        .select = run_in_separate_task,
+        .priv = ps_burst_fuse_now,
+        .update = fuse_update,
+        .help = "Do it now, or try again.",
+    },
+    {
+        .name = "Use Canon hardware",
+        .priv = &ps_burst_hw,
+        .max = 1,
+        .help = "Much faster. Turn it off only if there are problems.",
+    },
+    {
+        .name = "Tripod mode",
+        .select = menu_open_submenu,
+        .update = main_update,
+        .help = "Silent, from LiveView. Needs a tripod, M mode, manual focus, IS lens.",
+        .submenu_width = 700,
+        .children = (struct menu_entry[]) {
+            {
+                .name = "Take picture",
+                .select = run_in_separate_task,
+                .priv = pixshift_task,
+                .update = start_update,
+                .help = "Capture, align, fuse and save. MENU cancels.",
+            },
+            {
+                .name = "Frames",
+                .priv = &cfg_frames,
+                .min = MIN_FRAMES,
+                .max = PS_MAX_FRAMES,
+                .help = "Frames to fuse. More: cleaner and sharper, but slower.",
+                .help2 = "If they don't fit in memory, they are kept on the card meanwhile.",
+            },
+            {
+                .name = "IS dither",
+                .priv = &cfg_dither,
+                .max = 2,
+                .choices = CHOICES("OFF", "Hold", "Pulse"),
+                .help = "How to get some motion out of the lens stabilizer:",
+                .help2 = "Don't touch IS: motion from elsewhere.\n"
+                         "Keep half-shutter pressed, let IS drift.\n"
+                         "Also restart IS when it gets stuck in one place.\n",
+            },
+            {
+                .name = "Time limit",
+                .priv = &cfg_timeout,
+                .min = 5,
+                .max = 300,
+                .unit = UNIT_TIME,
+                .help = "Stop looking for useful frames after this time.",
+            },
+            {
+                .name = "Start delay",
+                .priv = &cfg_delay,
+                .max = 10,
+                .unit = UNIT_TIME,
+                .help = "Let the tripod settle after closing the menu.",
+            },
+            {
+                .name = "Save source frames",
+                .priv = &cfg_sources,
+                .max = 1,
+                .help = "Also save each frame as DNG, for fusing on a computer.",
+            },
+            MENU_EOL,
+        },
+    },
+    MENU_EOL,
+};
+
 static struct menu_entry pixshift_menu[] =
 {
     {
         .name = "Pixel shift",
         .select = menu_open_submenu,
         .priv = &ps_burst_mode,
-        .max = 2,
-        .choices = CHOICES("OFF", "ON", "ON, fuse later"),
+        .max = 1,
         .update = burst_update,
-        .help = "Turns each photo into a burst, fused into one sharper picture.",
-        .help2 = "Handheld, any photo mode. Image quality must include RAW.",
+        .help = "Take a photo, hold still until the beep: you get one sharper photo.",
+        .help2 = "Works in any photo mode. Image quality must include RAW.",
         .children = (struct menu_entry[]) {
             {
-                .name = "Every photo",
+                .name = "Pixel shift ",
                 .priv = &ps_burst_mode,
-                .max = 2,
-                .choices = CHOICES("OFF", "ON", "ON, fuse later"),
+                .max = 1,
                 .update = burst_update,
-                .help = "Just take a photo and hold still until the beep.",
-                .help2 = "Normal photos.\n"
-                         "Photo becomes a burst; fused when the camera is idle.\n"
-                         "Photo becomes a burst; fused when you tell it to.\n",
+                .help = "ON: every photo you take becomes one sharper photo.",
+                .help2 = "Hold still until the beep, then wait for the result.",
             },
             {
-                .name = "Frames per photo",
-                .priv = &ps_burst_frames,
-                .min = 2,
-                .max = 16,
-                .help = "Including your own. 4 is fast, 6 is good, 8 is slightly better.",
-            },
-            {
-                .name = "Output size",
+                .name = "Size",
                 .priv = &ps_burst_size,
                 .max = 1,
-                .choices = CHOICES("18 MP, fast", "72 MP"),
-                .help = "18 MP still has less noise, and cleaner colour and detail.",
+                .choices = CHOICES("18 MP (fast)", "72 MP (slow)"),
+                .help = "18 MP: cleaner, normal file size. 72 MP: most detail.",
             },
             {
-                .name = "File format",
+                .name = "Save as",
                 .priv = &ps_out_format,
                 .max = 2,
-                .choices = CHOICES("DNG", "JPEG", "DNG+JPEG"),
-                .help = "Raw, ready-to-use, or both. One of them is faster.",
+                .choices = CHOICES("RAW", "JPEG", "RAW+JPEG"),
+                .help = "File type of the finished photo. RAW is saved as DNG.",
             },
             {
-                .name = "JPEG sharpening",
-                .priv = &ps_out_sharpen,
-                .max = 10,
-                .help = "5: fine detail gets back the contrast lost to pixel size.",
-            },
-            {
-                .name = "Save all shots",
-                .priv = &ps_save_all,
-                .max = 1,
-                .help = "OFF: only the finished photo is kept. ON: also the shots it's made of.",
-                .help2 = "They always stay, if fusing doesn't work.",
-            },
-            {
-                .name = "Fuse last burst",
-                .select = run_in_separate_task,
-                .priv = ps_burst_fuse_now,
-                .update = fuse_update,
-                .help = "Bursts that are waiting, or else the last photos on the card.",
-            },
-            {
-                .name = "Camera hardware",
-                .priv = &ps_burst_hw,
-                .max = 1,
-                .help = "Decode raw and encode JPEG with Canon's hardware (EOS M2 1.0.3).",
-                .help2 = "Switches itself off if it doesn't work.",
-            },
-            {
-                .name = "Tripod, LiveView",
+                .name = "More options",
                 .select = menu_open_submenu,
-                .update = main_update,
-                .help = "Many raw LiveView frames instead of photos, moved by lens IS.",
-                .help2 = "Silent. Static scenes only, M mode, manual focus, IS lens.",
-                .submenu_width = 700,
-                .children = (struct menu_entry[]) {
-                    {
-                        .name = "Take picture",
-                        .select = run_in_separate_task,
-                        .priv = pixshift_task,
-                        .update = start_update,
-                        .help = "Capture, align, fuse and save. MENU cancels.",
-                    },
-                    {
-                        .name = "Frames",
-                        .priv = &cfg_frames,
-                        .min = MIN_FRAMES,
-                        .max = PS_MAX_FRAMES,
-                        .help = "Frames to fuse. More: cleaner and sharper, but slower.",
-                        .help2 = "If they don't fit in memory, they are kept on the card meanwhile.",
-                    },
-                    {
-                        .name = "IS dither",
-                        .priv = &cfg_dither,
-                        .max = 2,
-                        .choices = CHOICES("OFF", "Hold", "Pulse"),
-                        .help = "How to get some motion out of the lens stabilizer:",
-                        .help2 = "Don't touch IS: motion from elsewhere.\n"
-                                 "Keep half-shutter pressed, let IS drift.\n"
-                                 "Also restart IS when it gets stuck in one place.\n",
-                    },
-                    {
-                        .name = "Time limit",
-                        .priv = &cfg_timeout,
-                        .min = 5,
-                        .max = 300,
-                        .unit = UNIT_TIME,
-                        .help = "Stop looking for useful frames after this time.",
-                    },
-                    {
-                        .name = "Start delay",
-                        .priv = &cfg_delay,
-                        .max = 10,
-                        .unit = UNIT_TIME,
-                        .help = "Let the tripod settle after closing the menu.",
-                    },
-                    {
-                        .name = "Save source frames",
-                        .priv = &cfg_sources,
-                        .max = 1,
-                        .help = "Also save each frame as DNG, for fusing on a computer.",
-                    },
-                    MENU_EOL,
-                },
+                .help = "Not needed for normal use.",
+                .children = pixshift_more,
             },
             MENU_EOL,
         },
@@ -920,6 +933,7 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(ps_out_format)
     MODULE_CONFIG(ps_out_sharpen)
     MODULE_CONFIG(ps_burst_mode)
+    MODULE_CONFIG(ps_burst_later)
     MODULE_CONFIG(ps_burst_frames)
     MODULE_CONFIG(ps_burst_size)
     MODULE_CONFIG(ps_save_all)
