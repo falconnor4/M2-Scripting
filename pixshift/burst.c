@@ -129,30 +129,9 @@ static void add_job(int first, int count, int ours)
     num_jobs++;
 }
 
-/* how many since file number was "before"; files are saved with some delay */
-static int taken_since(int before) { return MAX(shots, files_since(before)); }
-
-/* Keep the shutter button pressed, until there are "target" photos. ML can do this too
- * (take_fast_pictures), but it counts files, so it would take too many. */
-static void hold_shutter(int before, int target)
-{
-    int limit = 3000 + target * (1000 + 2 * raw2shutter_ms(lens_info.raw_shutter));
-    lens_setup_af(AF_DISABLE);
-    SW1(1, 50);
-    SW2(1, 0);
-    for (int t = 0; t < limit && taken_since(before) < target && !ml_shutdown_requested; t += 10)
-    {
-        /* nothing happens at all? */
-        if (t > 3000 && taken_since(before) < 2) break;
-        msleep(10);
-    }
-    SW2(0, 50);
-    SW1(0, 50);
-    lens_cleanup_af();
-}
 
 /* Returns 0 if the camera doesn't get any further. */
-static int wait_until_saved(int before)
+static int wait_until_saved(int before, int quiet_ms)
 {
     int last = -1;
     for (int quiet = 0; quiet < SAVE_LIMIT_MS; quiet += 50)
@@ -163,49 +142,46 @@ static int wait_until_saved(int before)
         if (now != last) quiet = 0;
         last = now;
         /* without Canon's count: every shot must have become a file */
-        if (!saving() && files && (left == 0 || files >= shots) && quiet >= SAVED_MS) return 1;
+        if (!saving() && files && (left == 0 || files >= shots) && quiet >= quiet_ms) return 1;
         if (!gui_menu_shown() && quiet % 500 == 0)
-            bmp_printf(FONT_MED, 0, 60, "Pixel shift: saving, %d done, %d left      ", files, MAX(left, 0));
+            bmp_printf(FONT_MED, 0, 60, "Pixel shift: %d saved, %d left. Hold still     ", files, MAX(left, 0));
         msleep(50);
     }
     return 0;
 }
 
-/* The user has just taken a photo; file number was "before" until then */
+/* The user has just taken a photo; file number was "before" until then.
+ *
+ * The camera crashed when we changed drive mode and AF button and then held the shutter
+ * button by software, all that while the first photo was still being processed. So:
+ * no settings are changed, and nothing is done before the camera has finished. */
 static void take_the_rest(int before)
 {
-    int target = ps_burst_frames;
-    int old_drive = -1;
+    /* Canon's own burst, if the user holds the button in continuous mode */
+    while (get_halfshutter_pressed() && !ml_shutdown_requested) msleep(20);
+    int ok = wait_until_saved(before, SAVED_MS);
 
-    /* user may be taking a burst already */
-    while (get_halfshutter_pressed() && taken_since(before) < target && !ml_shutdown_requested) msleep(20);
-
-    if (taken_since(before) < target)
-    {
-        if (!is_continuous_drive())
+    if (ok && files_since(before) < 2)
+        for (int n = 1; ok && n < ps_burst_frames && !ml_shutdown_requested; n++)
         {
-            old_drive = drive_mode;
-            lens_set_drivemode(DRIVE_CONTINUOUS);
-            for (int t = 0; t < 500 && !is_continuous_drive(); t += 20) msleep(20);
+            /* the card is not in use now, so if this is the last line of the log, we know why */
+            LOG("taking photo %d of %d", n + 1, ps_burst_frames);
+            take_a_pic(AF_DONT_CHANGE);
+            ok = wait_until_saved(before, 200);
+            if (files_since(before) <= n) break;        /* it didn't; no focus? */
         }
-        if (is_continuous_drive()) hold_shutter(before, target);
-        /* one by one, if that's not possible */
-        for (int i = target - MAX(taken_since(before), 1); i > 0 && !ml_shutdown_requested; i--)
-            take_a_pic(AF_DISABLE);
-    }
-    beep();                             /* camera may be moved now */
-    LOG_LATER("burst: %d wanted, %d job states, %d files, %d unsaved", target, shots, files_since(before), ps_hw_unsaved());
-
-    /* nothing else may happen until everything is saved */
-    int ok = wait_until_saved(before);
-    if (old_drive >= 0) lens_set_drivemode(old_drive);
 
     int count = MIN(files_since(before), PT_MAX_FRAMES);
-    LOG_LATER("saved: %s, %d files, %d unsaved, job state %d", ok ? "yes" : "NO", count, ps_hw_unsaved(), lens_info.job_state);
+    LOG_LATER("burst: %s, %d files, %d unsaved, job state %d", ok ? "yes" : "NO", count, ps_hw_unsaved(), lens_info.job_state);
     stuck = !ok;
     if (!ok) NotifyBox(10000, "Camera is stuck while saving (%d left)\nPixel shift will leave these photos alone", ps_hw_unsaved());
-    else if (count < 2) NotifyBox(3000, "Pixel shift: no burst (%d photo)", count);
-    else add_job(DCIM_WRAP(before + 1), count, 1);
+    else log_save();
+    if (ok && count < 2) NotifyBox(3000, "Pixel shift: no burst (%d photo)", count);
+    if (ok && count >= 2)
+    {
+        NotifyBox(2000, "Pixel shift: %d photos taken", count);
+        add_job(DCIM_WRAP(before + 1), count, 1);
+    }
 }
 
 static void fuse_task();

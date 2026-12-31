@@ -247,11 +247,12 @@ static void run(const char * title, int srm, int shoot)
 }
 /* ---- photos: from files made by test_burst.py */
 int shooting_mode, drive_mode, pic_quality = 0x4060000, gui_state, ml_shutdown_requested;
-static int stuck, half, busy_until, shots, next_shot, saved, ignore_drive, touch_at, cancel_at, menu_open, tasks;
-int get_halfshutter_pressed(void) { return half || sw1_state; }
+static int stuck, half, busy_until, shots, next_shot, saved, touch_at, cancel_at, menu_open, tasks;
+static int hold, no_focus;
+int get_halfshutter_pressed(void) { return half || sw1_state || hold; }
 static int sw2_state, af_off;
-void SW2(int v, int wait) { sw2_state = v; msleep(wait); }
-int lens_setup_af(int x) { (void) x; af_off = 1; return 1; }
+void SW2(int v, int wait) { (void) wait; (void) v; CHECK(!"button pressed by software"); }
+int lens_setup_af(int x) { (void) x; CHECK(!"setting changed"); return 1; }
 void lens_cleanup_af(void) { af_off = 0; }
 int is_movie_mode(void) { return 0; }
 int is_bulb_mode(void) { return 0; }
@@ -260,7 +261,7 @@ int is_hdr_bracketing_enabled(void) { return 0; }
 int raw2shutter_ms(int x) { return x; }
 int is_continuous_drive(void) { return drive_mode == DRIVE_CONTINUOUS; }
 int gui_menu_shown(void) { return menu_open; }
-void lens_set_drivemode(int m) { if (!ignore_drive) drive_mode = m; }
+void lens_set_drivemode(int m) { (void) m; CHECK(!"setting changed"); }
 char * get_file_prefix(void) { return "IMG_"; }
 void task_create(const char * n, int p, int st, void * f, void * a) { (void) n; (void) p; (void) st; (void) a; tasks++; ((void (*)(void)) f)(); }
 static void job_state(uint32_t v) { lens_info.job_state = v; prop_PROP_LAST_JOB_STATE(0, 0, &v, 4); }
@@ -270,7 +271,7 @@ static int jam, sleepy;
 static void photo_step(void)
 {
     if (!photo_dir) return;
-    if (sw2_state && drive_mode == 1 && clock_ms >= next_shot) { CHECK(af_off); shoot(); next_shot = clock_ms + 250; }
+    if (hold && drive_mode == 1 && clock_ms >= next_shot) { shoot(); next_shot = clock_ms + 250; hold--; }
     if (jam && saved >= jam) { if (lens_info.job_state) job_state(0); return; }
     if (sleepy && saved == 2 && clock_ms < sleepy) { if (lens_info.job_state) job_state(0); return; }
     if (saved == shots || clock_ms < busy_until - (shots - saved - 1) * 400) return;
@@ -288,7 +289,7 @@ static void photo_step(void)
 /* Canon's count of unfinished photos; jam: the camera stops saving after so many */
 static int jam, no_count, sleepy;
 int ps_hw_unsaved(void) { return no_count ? -1 : shots - saved; }
-int take_a_pic(int af) { (void) af; CHECK(!half); shoot(); while (saved < shots) msleep(10); return 0; }
+int take_a_pic(int af) { CHECK(af == AF_DONT_CHANGE && !half && saved == shots); if (!no_focus) { shoot(); msleep(100); } return 0; }
 static void burst_shown(const char * b)
 {
     int p;
@@ -304,7 +305,7 @@ static int photos(void) { int n = 0; for (int i = 0; i < FILES; i++) n += strstr
 static void tidy(const char * title)
 {
     printf("-- %s: %s\n", title, last_msg);
-    CHECK(!ps_running && !ps_burst_fusing && allocs == 0 && !is_file("B:/DCIM/100CANON/PSHIFT.TMP") && drive_mode == 0 && !sw1_state && !sw2_state && !af_off);
+    CHECK(!ps_running && !ps_burst_fusing && allocs == 0 && !is_file("B:/DCIM/100CANON/PSHIFT.TMP") && !sw1_state && !sw2_state && !af_off); drive_mode = 0;
     for (int i = 0; i < FILES; i++) CHECK(!files[i].open);
     last_msg[0] = 0;
 }
@@ -367,15 +368,14 @@ static void photo_tests(const char * dir)
     jhw_fail_at = jhw_calls + 5; ps_burst_fuse_now(); CHECK(same("B:/DCIM/100CANON/PSH_0001.JPG", "B:/DCIM/100CANON/PSH_0009.JPG") && !ps_burst_hw && lv); tidy("Canon encoder fails in the middle");
     ps_burst_hw = 1; cancel_at = 50; ps_burst_fuse_now(); CHECK(!cancel_at && lv && !jhw_running && !is_file("B:/DCIM/100CANON/PSH_0010.JPG")); tidy("cancelled while encoding"); chunk_size = 2200000;
 
-    /* only one photo in the end; camera refuses continuous drive; new photo while fusing the last one */
-    clear_card(); shots = saved = 0; ps_burst_size = 0; ps_burst_frames = 3; ignore_drive = 1; ps_out_format = 0;
+    /* only one photo in the end; new photo while fusing the last one */
+    clear_card(); shots = saved = 0; ps_burst_size = 0; ps_burst_frames = 3; ps_out_format = 0;
     shoot(); touch_at = 50; for (int i = 0; i < 600 && touch_at; i++) user_waits(50);
     CHECK(!touch_at && !OUT(1, "DNG") && photos() == 3 && ps_burst_waiting() == 1); tidy("interrupted");
     shoot(); user_waits(1000);
     CHECK(photos() == 6 && ps_burst_waiting() == 2);
     user_waits(30000);
     CHECK(OUT(1, "DNG") && OUT(2, "DNG") && !OUT(3, "DNG") && photos() == 0 && count_files() == 2 && ps_burst_waiting() == 0); tidy("two bursts, done later");
-    ignore_drive = 0;
     clear_card(); shots = saved = 0; ps_out_format = 1; shoot(); user_waits(30000);
     CHECK(OUT(1, "JPG") && count_files() == 1); tidy("one press, one file");
 
@@ -383,6 +383,13 @@ static void photo_tests(const char * dir)
     clear_card(); shots = saved = 0; shoot(); while (photos() < 3) user_waits(50);
     CHECK(!OUT(1, "JPG")); card_free = 100000; user_waits(30000);
     CHECK(!OUT(1, "JPG") && photos() == 3 && count_files() == 3); tidy("card full, all shots still there"); card_free = 0x7fffffff;
+
+    /* the user holds the button in continuous mode: only those photos, whatever the setting is */
+    clear_card(); shots = saved = 0; drive_mode = 1; hold = 5; user_waits(40000);
+    CHECK(shots == 5 && OUT(1, "JPG") && count_files() == 1); tidy("Canon's own burst");
+    /* no focus: use what we have, or leave the only one alone */
+    clear_card(); shots = saved = 0; no_focus = 1; shoot(); user_waits(30000); no_focus = 0;
+    CHECK(shots == 1 && photos() == 1 && count_files() == 1 && ps_burst_waiting() == 0); tidy("no focus");
 
     /* something in the camera is always busy: don't try forever, and don't delete anything */
     clear_card(); shots = saved = 0; shoot(); while (photos() < 3) user_waits(50);

@@ -25,6 +25,7 @@ struct lens_info { int job_state, raw_shutter, raw_iso, aperture, focal_len, wb_
 extern struct raw_info raw_info; extern struct raw_capture_info raw_capture_info; extern struct lens_info lens_info;
 enum { WB_AUTO, WB_SUNNY, WB_SHADE, WB_CLOUDY, WB_TUNGSTEN, WB_FLUORESCENT, WB_FLASH, WB_KELVIN };
 void PauseLiveView(void); int ResumeLiveView(void);
+#define AF_DONT_CHANGE -1
 extern int lv, RECORDING; extern char camera_model[];
 int raw2iso(int); int get_current_shutter_reciprocal_x1000(void);
 int raw_lv_settings_still_valid(void); void raw_lv_redirect_edmac(void *);

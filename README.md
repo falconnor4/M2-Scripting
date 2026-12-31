@@ -9,13 +9,13 @@ with less noise, cleaner colour and up to twice the width and height
 (**72 MP** instead of 18). Hands never hold still, and that is what makes it
 work: each photo samples the scene at slightly different points.
 
-**Status: experimental.** The first try on a camera ended with Canon's firmware
-stuck while saving the burst; the battery had to be removed and some shots were
-lost. The module now waits until Canon's own count of unsaved photos is zero before it
-uses any memory, which is the likely cause, but that has not been confirmed on a
-camera yet. The image processing is tested on a computer and under ARM emulation, the
-rest against a simulated camera. Try it on unimportant photos, with a card that holds
-nothing else you need.
+**Status: experimental, never completed on a camera yet.** The first two versions
+tried on one locked it up while the burst was being taken or saved; the battery had to
+be removed and shots were lost. They held the shutter button by software and changed
+drive mode and the AF button during the first photo. This version does neither, but
+that this was the cause is not confirmed. The image processing is tested on a computer
+and under ARM emulation, the rest against a simulated camera. Try it on unimportant
+photos, with a card that holds nothing else you need.
 
 ### Use
 
@@ -23,8 +23,12 @@ nothing else you need.
 2. Canon menu: image quality **RAW** or **RAW+JPEG**. Only raw photos can be
    fused; the module makes the JPEG itself.
 3. *Shoot > Pixel shift*: ON. This is remembered.
-4. Take a photo, in any photo mode, manual or automatic. Hold still until the
-   beep.
+4. Take photos, in any photo mode, in one of two ways:
+   - **Faster:** set Canon's drive mode to continuous, and hold the button for about 6
+     shots. All shots of the burst are used, up to 16.
+   - Or take a single photo and hold still. The module takes the others one by one, and
+     waits for each to be saved, so this takes several seconds. Manual focus helps, as
+     the camera may focus again for each one.
 5. The top of the screen shows how many shots are still being saved. Two seconds
    after the last one it starts fusing. The result is `PSH_0001.JPG` (and/or `.DNG`), next to your
    photos. **Half-press the shutter to interrupt it** at any time and shoot; it
@@ -41,7 +45,7 @@ nothing else you need.
 | Setting | |
 |---|---|
 | Keep all shots | OFF: only the finished photo is kept. ON: also the shots it is made of |
-| Shots per photo | 4 is fast, 6 is good, 8 is slightly better |
+| Shots per photo | For single photos. 4 is fast, 6 is good, 8 is slightly better |
 | Sharpening | For JPEG |
 | Combine later | ON: only takes the bursts; use *Combine last burst* when it suits you |
 | Combine last burst | Do it now, or try again |
@@ -57,7 +61,7 @@ found by itself.
 Bursts not yet fused are forgotten when the camera is switched off, but *Combine
 last burst* finds the last one on the card.
 
-**Speed.** The burst should take a second or two. Fusing 6
+**Speed.** Fusing 6
 photos should take roughly 30 seconds for 18 MP and 70 seconds for 72 MP.
 These are estimates from counted instructions, not measured on a camera; the
 message at the end shows the real times, with a + where Canon's hardware was used.
@@ -68,8 +72,7 @@ the camera doesn't finish saving a burst, the module leaves it alone and says so
 
 Not used in movie mode, bulb, Handheld Night Scene, HDR Backlight Control, with
 exposures longer than 1 second, or together with ML's intervalometer or HDR
-bracketing. While taking the burst, drive mode is switched to continuous and
-autofocus is moved off the shutter button; both are restored afterwards.
+bracketing. The module doesn't change any camera settings.
 
 ### How it works
 
@@ -106,9 +109,8 @@ To use it:
 3. **Tripod**, or the camera resting on something solid, and a still subject.
    Lens with IS switched on. Not handheld: this mode only corrects shifts.
 4. For 16 frames, leave 700 MB free on the card (1.3 GB for 32).
-5. *Shoot > Pixel shift > More options > Tripod mode > Take picture*. SET, MENU or PLAY cancels. The first
-   beep means that capture is done and the camera may be moved; keep it switched
-   on until the second one.
+5. *Shoot > Pixel shift > More options > Tripod mode > Take picture*. SET, MENU or PLAY cancels. Don't move
+   the camera until it says *rendering*.
 
 RAW video, half-shutter zoom and Silent Picture get in the way. They are
 switched off while the module runs, and restored at the end.

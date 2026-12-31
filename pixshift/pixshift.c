@@ -862,7 +862,7 @@ static struct menu_entry pixshift_menu[] =
         .priv = &ps_burst_mode,
         .max = 1,
         .update = burst_update,
-        .help = "Take a photo, hold still until the beep: you get one sharper photo.",
+        .help = "Take a photo, hold still while it takes more: you get a sharper one.",
         .help2 = "Works in any photo mode. Image quality must include RAW.",
         .children = (struct menu_entry[]) {
             {
@@ -871,7 +871,7 @@ static struct menu_entry pixshift_menu[] =
                 .max = 1,
                 .update = burst_update,
                 .help = "ON: every photo you take becomes one sharper photo.",
-                .help2 = "Hold still until the beep, then wait for the result.",
+                .help2 = "Faster: set Canon drive mode to continuous, hold the button for 6 shots.",
             },
             {
                 .name = "Size",
