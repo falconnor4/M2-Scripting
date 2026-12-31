@@ -8,8 +8,8 @@
 #define PT_BLOCK      16        /* sensor pixels per overview pixel */
 #define PT_GRID_X     5         /* alignment windows */
 #define PT_GRID_Y     4
-#define PT_WIN_W      192       /* in Bayer cells */
-#define PT_WIN_H      160
+#define PT_WIN_W      96        /* in cells of 4x4 pixels */
+#define PT_WIN_H      80
 #define PT_TILE_H     16
 #define PT_TILE_MAX   64
 #define PT_MAX_SCALE  2
@@ -47,7 +47,7 @@ int  pt_map_size(const struct ps_geom * g);                 /* bytes */
 void pt_make_map(const struct ps_geom * g, const void * frame, int black, struct pt_map * m, int16_t * line_buf /* 2 * width */);
 
 /* bytes needed for alignment windows of the first frame, and one for the others */
-#define PT_ALIGN_MEM ((PT_GRID_X * PT_GRID_Y + 1) * PT_WIN_W * PT_WIN_H * 2)
+#define PT_ALIGN_MEM (PT_GRID_X * PT_GRID_Y * 2 * PT_WIN_W * PT_WIN_H * 2)
 /* Call for each frame in order, as soon as its map is ready. All of the frame must be in memory. */
 int  pt_align(struct pt_set * s, int k, const void * frame, uint16_t * mem);
 /* When done: choose the reference, match brightness. Returns number of usable frames. */

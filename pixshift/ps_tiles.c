@@ -86,10 +86,27 @@ static uint32_t map_sad(const struct pt_map * a, const struct pt_map * b, int sx
             sad += ABS(d) >> 2;
         }
     }
-    return sad;
+    /* nothing to see, or a repeating pattern: hands don't move that much */
+    return sad + (sad >> 7) * (ABS(sx) + ABS(sy));
 }
 
-/* whole overview pixels */
+/* Exposure time is never exactly the same, and a uniform difference in brightness can be
+ * more than what there is to see; so, make them equal. Result in tmp, unless it doesn't fit. */
+static struct pt_map same_brightness(const struct pt_map * a, const struct pt_map * b, uint16_t * tmp, int size)
+{
+    int n = a->w * a->h;
+    uint32_t sa = 0, sb = 0;
+    struct pt_map r = *b;
+    if (n > size) return r;
+    for (int i = 0; i < n; i++) { sa += a->px[i] >> 4; sb += b->px[i] >> 4; }
+    while (sa >= 1 << 20) { sa >>= 1; sb >>= 1; }
+    if (!sb) return r;
+    uint32_t gain = COERCE((sa << 12) / sb, 2048, 5120);
+    for (int i = 0; i < n; i++) { uint32_t v = b->px[i] * gain >> 12; tmp[i] = MIN(v, 65535); }
+    r.px = tmp;
+    return r;
+}
+
 static void coarse_align(const struct pt_map * a, const struct pt_map * b, int * sx, int * sy)
 {
     int m = MIN(24, MIN(a->w, a->h) / 5);
@@ -123,37 +140,112 @@ static float eval(const float * c, const float * b)
     return c[0] + c[1] * b[1] + c[2] * b[2] + c[3] * b[3] + c[4] * b[4] + c[5] * b[5];
 }
 
-struct sample { int x, y, d[2], ok; };
+struct sample { int x, y, d[2], ok, err; };
 
-/* least squares; terms = 6 (quadratic) or 3 (linear) */
-static int fit(const struct ps_geom * g, const struct sample * p, int n, int terms, struct pt_warp * w)
+/* where the frames match well, the position is most accurate */
+static float weight_of(const struct sample * p, int best)
 {
-    float m[6][8];
-    for (int i = 0; i < terms; i++) for (int j = 0; j < terms + 2; j++) m[i][j] = i == j ? 1e-3f : 0;
+    int e = MIN(p->err, 0x7FFF);
+    return MAX((float)(best * best + 16) / (float)(e * e + 16), 0.05f);
+}
+
+static int best_err(const struct sample * p, int n)
+{
+    int best = 0x7FFF;
+    for (int k = 0; k < n; k++) if (p[k].ok) best = MIN(best, p[k].err);
+    return best;
+}
+
+/* Result of a fit: position error at (x,y) is that of a single measurement times sqrt(leverage) */
+struct fit { int simple; float inv[6][6]; float x, y, one, dist; };
+
+/* Few windows: shift, rotation and scale only. That's what hands do, and it's known
+ * everywhere, even if all of the windows are in one row (landscape with a blank sky). */
+static int fit_simple(const struct ps_geom * g, const struct sample * p, int n, struct pt_warp * w, struct fit * f)
+{
+    int best = best_err(p, n);
+    float sw = 0, sx = 0, sy = 0, dx = 0, dy = 0;
+    f->simple = 1;
     for (int k = 0; k < n; k++)
     {
         if (!p[k].ok) continue;
-        float b[6];
+        float q = weight_of(&p[k], best);
+        sw += q;
+        sx += q * (float) p[k].x;    sy += q * (float) p[k].y;
+        dx += q * (float) p[k].d[0]; dy += q * (float) p[k].d[1];
+    }
+    float in = 1.0f / sw, s2 = 0, zoom = 0, rot = 0;
+    sx *= in; sy *= in; dx *= in; dy *= in;
+    for (int k = 0; k < n; k++)
+    {
+        if (!p[k].ok) continue;
+        float q = weight_of(&p[k], best);
+        float x = (float) p[k].x - sx, y = (float) p[k].y - sy, ex = (float) p[k].d[0] - dx, ey = (float) p[k].d[1] - dy;
+        s2 += q * (x * x + y * y);
+        zoom += q * (x * ex + y * ey);
+        rot  += q * (x * ey - y * ex);
+    }
+    if (s2 < 1000.0f) return 0;
+    zoom /= s2; rot /= s2;
+    f->x = sx; f->y = sy; f->one = in; f->dist = 1.0f / s2;
+    /* see basis */
+    float hw = (float)(g->x2 - g->x1) * 0.5f, hh = (float)(g->y2 - g->y1) * 0.5f;
+    float cx = (float)(g->x1 + g->x2) * 0.5f - sx, cy = (float)(g->y1 + g->y2) * 0.5f - sy;
+    for (int i = 3; i < 6; i++) w->c[0][i] = w->c[1][i] = 0;
+    w->c[0][0] = dx + zoom * cx - rot * cy; w->c[0][1] = zoom * hw; w->c[0][2] = -rot * hh;
+    w->c[1][0] = dy + rot * cx + zoom * cy; w->c[1][1] = rot * hw;  w->c[1][2] = zoom * hh;
+    return 1;
+}
+
+/* least squares; quadratic: also perspective and distortion */
+static int fit(const struct ps_geom * g, const struct sample * p, int n, struct pt_warp * w, struct fit * f)
+{
+    enum { N = 6, COLS = N * 2 + 2 };
+    float m[N][COLS];
+    int best = best_err(p, n);
+    f->simple = 0;
+    for (int i = 0; i < N; i++) for (int j = 0; j < COLS; j++) m[i][j] = i == j ? 1e-3f : j == N + 2 + i ? 1.0f : 0;
+    for (int k = 0; k < n; k++)
+    {
+        if (!p[k].ok) continue;
+        float b[N], weight = weight_of(&p[k], best);
         basis(g, p[k].x, p[k].y, b);
-        for (int i = 0; i < terms; i++)
+        for (int i = 0; i < N; i++)
         {
-            for (int j = 0; j < terms; j++) m[i][j] += b[i] * b[j];
-            for (int e = 0; e < 2; e++) m[i][terms + e] += b[i] * (float) p[k].d[e];
+            for (int j = 0; j < N; j++) m[i][j] += b[i] * b[j] * weight;
+            for (int e = 0; e < 2; e++) m[i][N + e] += b[i] * weight * (float) p[k].d[e];
         }
     }
-    for (int c = 0; c < terms; c++)         /* symmetric, positive definite: no pivoting */
+    for (int c = 0; c < N; c++)             /* symmetric, positive definite: no pivoting */
     {
         if (m[c][c] < 0.01f) return 0;
-        for (int r = 0; r < terms; r++)
+        for (int r = 0; r < N; r++)
         {
             if (r == c) continue;
-            float f = m[r][c] / m[c][c];
-            for (int k = c; k < terms + 2; k++) m[r][k] -= f * m[c][k];
+            float q = m[r][c] / m[c][c];
+            for (int k = c; k < COLS; k++) m[r][k] -= q * m[c][k];
         }
     }
-    for (int e = 0; e < 2; e++)
-        for (int i = 0; i < 6; i++) w->c[e][i] = i < terms ? m[i][terms + e] / m[i][i] : 0;
+    for (int i = 0; i < N; i++)
+    {
+        float q = 1.0f / m[i][i];
+        for (int j = 0; j < N; j++) f->inv[i][j] = m[i][N + 2 + j] * q;
+        for (int e = 0; e < 2; e++) w->c[e][i] = m[i][N + e] * q;
+    }
     return 1;
+}
+
+static float leverage(const struct ps_geom * g, const struct fit * f, int x, int y)
+{
+    if (f->simple)
+    {
+        float dx = (float) x - f->x, dy = (float) y - f->y;
+        return f->one + (dx * dx + dy * dy) * f->dist;
+    }
+    float b[6], h = 0;
+    basis(g, x, y, b);
+    for (int i = 0; i < 6; i++) for (int j = 0; j < 6; j++) h += b[i] * f->inv[i][j] * b[j];
+    return h;
 }
 
 static int iroot(uint32_t v)
@@ -168,6 +260,9 @@ static int iroot(uint32_t v)
     return r;
 }
 
+/* Drop the worst window until all of them agree (tolerance in 1/256 px).
+ * The worst one is that with the largest distance from what the others say: in a corner,
+ * the fit follows a wrong window, and the distance from the fit doesn't look bad at all. */
 static int fit_robust(const struct ps_geom * g, struct sample * p, int n, struct pt_warp * w, int tolerance)
 {
     int left = 0;
@@ -175,76 +270,117 @@ static int fit_robust(const struct ps_geom * g, struct sample * p, int n, struct
     int start = left;
     for (;;)
     {
-        /* drop the worst window until all of them agree (tolerance in 1/256 px) */
-        int terms = left >= 10 ? 6 : 3;
-        if (left < 4 || left * 2 < start || !fit(g, p, n, terms, w)) return 0;
-        int worst = -1, err = 0;
+        struct fit f;
+        float b[6], sum = 0;
+        if (left < 3 || left * 2 < start) return 0;
+        if (!(left >= 10 && fit(g, p, n, w, &f)) && !fit_simple(g, p, n, w, &f)) return 0;
+        int worst = -1, err = 0, best = best_err(p, n);
+        float worst_other = 0;
         for (int i = 0; i < n; i++)
         {
             if (!p[i].ok) continue;
-            float b[6];
             basis(g, p[i].x, p[i].y, b);
             int ex = p[i].d[0] - (int) eval(w->c[0], b), ey = p[i].d[1] - (int) eval(w->c[1], b);
             ex = MIN(ABS(ex), 20000); ey = MIN(ABS(ey), 20000);
             int e = iroot(ex * ex + ey * ey);
-            if (e >= err) { err = e; worst = i; }
+            float weight = weight_of(&p[i], best), rest = 1.0f - weight * leverage(g, &f, p[i].x, p[i].y);
+            float other = (float) e / MAX(rest, 0.1f);
+            sum += weight * (float) e * (float) e;
+            err = MAX(err, e);
+            if (worst < 0 || other > worst_other) { worst_other = other; worst = i; }
         }
         w->err = err;
         w->windows = left;
-        if (err <= tolerance) return 1;
+        if (err <= tolerance && worst_other <= (float)(3 * tolerance))
+        {
+            /* Also good where there are no windows? Expected error in the corners: at most 1/2 px,
+             * or 2 px where it can't be measured, as there is hardly anything to see. */
+            sum = sum / (float) MAX(left - (f.simple ? 2 : 6), 1) + 16.0f;
+            if (tolerance < 100) for (int i = 0; i < 4; i++)
+            {
+                int corner = (i & 1 ? PT_GRID_X - 1 : 0) + (i & 2 ? n - PT_GRID_X : 0);
+                float limit = p[corner].ok ? 128.0f : 512.0f;
+                if (sum * leverage(g, &f, i & 1 ? g->x2 : g->x1, i & 2 ? g->y2 : g->y1) > limit * limit) return 0;
+            }
+            return 1;
+        }
         p[worst].ok = 0;
         left--;
     }
 }
 
+/* strength of fine detail in a few lines of the window: the frame with the least motion blur has most of it */
+static uint32_t fine_detail(const struct ps_geom * g, const void * frame, int x0, int y0)
+{
+    enum { N = PT_WIN_W * 4 };
+    int16_t l0[N], l1[N];
+    uint32_t sum = 0;
+    for (int y = 4; y < PT_WIN_H * 4 - 2; y += 16)
+    {
+        const uint8_t * p = (const uint8_t *) frame + (y0 + y) * g->pitch + x0 / 8 * 14;
+        ps_unpack_line(p, N, l0);
+        ps_unpack_line(p + g->pitch, N, l1);
+        int c0 = 0, c1 = 0;             /* pairs of pixels, 1:2:1 */
+        uint32_t row = 0;
+        for (int x = 0; x + 6 <= N; x += 4)
+        {
+            const int16_t * a = l0 + x, * b = l1 + x;
+            int c2 = a[0] + a[1] + b[0] + b[1] + 2 * (a[2] + a[3] + b[2] + b[3]) + a[4] + a[5] + b[4] + b[5];
+            if (x >= 8) { int d = 2 * c1 - c0 - c2; row += ABS(d) >> 4; }
+            c0 = c1; c1 = c2;
+        }
+        sum += row;
+    }
+    return sum >> 3;
+}
+
 int pt_align(struct pt_set * s, int k, const void * frame, uint16_t * mem)
 {
     const struct ps_geom * g = &s->g;
-    const int size = PT_WIN_W * PT_WIN_H, nw = PT_GRID_X * PT_GRID_Y;
-    int ww = PT_WIN_W * 2, wh = PT_WIN_H * 2;
+    enum { SIZE = PT_WIN_W * PT_WIN_H, NW = PT_GRID_X * PT_GRID_Y, WW = PT_WIN_W * 4, WH = PT_WIN_H * 4 };
     int aw = g->x2 - g->x1, ah = g->y2 - g->y1;
     s->usable[k] = 0;
     for (int e = 0; e < 2; e++) for (int i = 0; i < 6; i++) s->warp[k].c[e][i] = 0;
     s->warp[k].windows = s->warp[k].err = 0;
-    if (aw < ww + 64 || ah < wh + 64) return 0;
+    if (aw < WW + 64 || ah < WH + 64) return 0;
 
     int sx = 0, sy = 0;
-    if (k) coarse_align(&s->map[0], &s->map[k], &sx, &sy);
+    if (k)
+    {
+        struct pt_map b = same_brightness(&s->map[0], &s->map[k], mem + NW * SIZE, NW * SIZE);
+        coarse_align(&s->map[0], &b, &sx, &sy);
+    }
     sx *= PT_BLOCK; sy *= PT_BLOCK;
 
-    struct sample p[PT_GRID_X * PT_GRID_Y];
-    struct ps_cells ref, cur;
+    int min_x = (g->x1 + 7) & ~7, max_x = (g->x2 - WW) & ~7;
+    int min_y = (g->y1 + 1) & ~1, max_y = (g->y2 - WH) & ~1;
+    struct sample p[NW];
+    struct { int x, y; } at[NW];        /* where the window is in this frame, relative to the reference */
+    struct ps_cells ref = { PT_WIN_W, PT_WIN_H, 0 }, cur;
     uint32_t sharp = 0;
-    for (int i = 0; i < nw; i++)
+    for (int i = 0; i < NW; i++)
     {
-        int x0 = (g->x1 + 16 + (aw - ww - 32) * (i % PT_GRID_X) / (PT_GRID_X - 1)) & ~1;
-        int y0 = (g->y1 + 16 + (ah - wh - 32) * (i / PT_GRID_X) / (PT_GRID_Y - 1)) & ~1;
+        int x0 = (g->x1 + 16 + (aw - WW - 32) * (i % PT_GRID_X) / (PT_GRID_X - 1)) & ~7;
+        int y0 = (g->y1 + 16 + (ah - WH - 32) * (i / PT_GRID_X) / (PT_GRID_Y - 1)) & ~1;
         p[i].ok = 0;
-        p[i].x = x0 + ww / 2;
-        p[i].y = y0 + wh / 2;
+        p[i].err = 0;                   /* all the same at first: with rotation, this says nothing */
+        p[i].x = x0 + WW / 2;
+        p[i].y = y0 + WH / 2;
 
         /* the window moves along with the image, but has to stay inside */
-        int cx = COERCE(x0 + sx, (g->x1 + 1) & ~1, (g->x2 - ww) & ~1);
-        int cy = COERCE(y0 + sy, (g->y1 + 1) & ~1, (g->y2 - wh) & ~1);
-
-        cur.px = k ? mem + nw * size : mem + i * size;
-        ps_extract_cells_at(g, frame, cx, cy, PT_WIN_W, PT_WIN_H, &cur);
-
-        /* strength of fine detail tells which frame has the least motion blur */
-        uint32_t row = 0;
-        for (int y = 1; y < PT_WIN_H; y += 4)
-        {
-            const uint16_t * q = cur.px + y * PT_WIN_W;
-            for (int x = 2; x < PT_WIN_W; x += 2) { int d = q[x] * 2 - q[x-2] - q[(x+2) % PT_WIN_W]; row += ABS(d) >> 2; }
-        }
-        sharp += row >> 5;
+        int cx = COERCE(x0 + sx, min_x, max_x), cy = COERCE(y0 + sy, min_y, max_y);
+        at[i].x = cx - x0;
+        at[i].y = cy - y0;
+        ref.px = mem + i * SIZE;
+        cur.px = k ? ref.px + NW * SIZE : ref.px;
+        ps_extract_cells4(g, frame, cx, cy, PT_WIN_W, PT_WIN_H, &cur);
+        sharp += fine_detail(g, frame, cx, cy);
         if (!k) continue;
 
-        ref.w = PT_WIN_W; ref.h = PT_WIN_H; ref.px = mem + i * size;
         struct ps_shift d;
-        if (!ps_register(&ref, &cur, 0, &d)) continue;
-        p[i].d[0] = d.dx + (cx - x0) * PS_ONE;
-        p[i].d[1] = d.dy + (cy - y0) * PS_ONE;
+        if (!ps_register4(&ref, &cur, &d)) continue;
+        p[i].d[0] = d.dx + at[i].x * PS_ONE;
+        p[i].d[1] = d.dy + at[i].y * PS_ONE;
         p[i].ok = 1;
     }
     s->sharp[k] = sharp;
@@ -252,12 +388,15 @@ int pt_align(struct pt_set * s, int k, const void * frame, uint16_t * mem)
     if (!k) return 1;
 
     /* Rotation makes the shift vary within a window; now that we know by how
-     * much, measure again. */
-    for (int pass = 0; pass < 2; pass++)
+     * much, measure again, until it settles. That's usually after 2 times; with moving
+     * objects, the first result can be far off, and it takes longer. */
+    s->usable[k] = 0;
+    if (!fit_robust(g, p, NW, &s->warp[k], 400)) return 0;
+    for (int pass = 0; ; pass++)
     {
-        s->usable[k] = 0;
-        if (!fit_robust(g, p, nw, &s->warp[k], pass ? 100 : 400)) return 0;
-        for (int i = 0; i < nw; i++)
+        if (pass == 8) return 0;
+        int start[NW][2];
+        for (int i = 0; i < NW; i++)
         {
             float b[6], l[2][6], q[2];
             struct pt_warp * w = &s->warp[k];
@@ -271,19 +410,37 @@ int pt_align(struct pt_set * s, int k, const void * frame, uint16_t * mem)
                 /* 1/256 px per 128 px = 1/65536 per 1/2 */
                 for (int f = 0; f < 2; f++) grad[e][f] = (int)((eval(w->c[e], l[f]) - q[e]) * 2.0f);
             }
-            int x0 = p[i].x - ww / 2, y0 = p[i].y - wh / 2;
-            int cx = COERCE(x0 + ((int) q[0] >> 9) * 2, (g->x1 + 1) & ~1, (g->x2 - ww) & ~1);
-            int cy = COERCE(y0 + ((int) q[1] >> 9) * 2, (g->y1 + 1) & ~1, (g->y2 - wh) & ~1);
-            cur.px = mem + nw * size;
-            ps_extract_cells_at(g, frame, cx, cy, PT_WIN_W, PT_WIN_H, &cur);
-            ref.w = PT_WIN_W; ref.h = PT_WIN_H; ref.px = mem + i * size;
-            struct ps_shift d = { .dx = (int) q[0] - (cx - x0) * PS_ONE, .dy = (int) q[1] - (cy - y0) * PS_ONE };
+            ref.px = mem + i * SIZE;
+            cur.px = ref.px + NW * SIZE;
+            cur.w = PT_WIN_W; cur.h = PT_WIN_H;
+            /* read it again only if too much of the window was somewhere else */
+            int x0 = p[i].x - WW / 2, y0 = p[i].y - WH / 2, dx = start[i][0] = (int) q[0], dy = start[i][1] = (int) q[1];
+            int cx = COERCE(x0 + (dx >> 8), min_x, max_x) & ~7, cy = COERCE(y0 + (dy >> 8), min_y, max_y) & ~1;
+            if (ABS(cx - x0 - at[i].x) > 24 || ABS(cy - y0 - at[i].y) > 24)
+            {
+                at[i].x = cx - x0;
+                at[i].y = cy - y0;
+                ps_extract_cells4(g, frame, cx, cy, PT_WIN_W, PT_WIN_H, &cur);
+            }
+            struct ps_shift d = { .dx = dx - at[i].x * PS_ONE, .dy = dy - at[i].y * PS_ONE };
             p[i].ok = ps_refine(&ref, &cur, grad, &d);
-            p[i].d[0] = d.dx + (cx - x0) * PS_ONE;
-            p[i].d[1] = d.dy + (cy - y0) * PS_ONE;
+            p[i].err = d.err;
+            p[i].d[0] = d.dx + at[i].x * PS_ONE;
+            p[i].d[1] = d.dy + at[i].y * PS_ONE;
         }
+        if (!fit_robust(g, p, NW, &s->warp[k], pass ? 100 : 200)) return 0;
+        int change = 0;
+        for (int i = 0; i < NW; i++)
+        {
+            float b[6];
+            basis(g, p[i].x, p[i].y, b);
+            for (int e = 0; e < 2; e++) change = MAX(change, ABS((int) eval(s->warp[k].c[e], b) - start[i][e]));
+        }
+        /* 1/16 px; the next change would be a lot smaller. If it takes long, that's where
+         * there is nothing to see; the check below decides whether that matters. */
+        if (change < (pass < 4 ? 16 : 64)) break;
     }
-    s->usable[k] = fit_robust(g, p, nw, &s->warp[k], 80);
+    s->usable[k] = fit_robust(g, p, NW, &s->warp[k], 80);
     return s->usable[k];
 }
 

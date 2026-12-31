@@ -89,6 +89,8 @@ void ps_pack_line_dng(const uint16_t * src, int width, void * dst);
 /* centre row of a registration window */
 int  ps_window_row(const struct ps_geom * g, int win);
 /* any position (even) and size */
+void ps_extract_cells4(const struct ps_geom * g, const void * frame, int x0, int y0, int w, int h, struct ps_cells * c);
+int  ps_register4(const struct ps_cells * ref, const struct ps_cells * cur, struct ps_shift * out);
 void ps_extract_cells_at(const struct ps_geom * g, const void * frame, int x0, int y0, int w, int h, struct ps_cells * c);
 void ps_extract_cells(const struct ps_geom * g, const void * frame, int win, struct ps_cells * c);
 

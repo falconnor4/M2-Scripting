@@ -196,21 +196,42 @@ static int match_1d(const int32_t * a, const int32_t * b, int n)
     return best_s;
 }
 
-static uint32_t sad_2d(const struct ps_cells * r, const struct ps_cells * c, int sx, int sy)
+static uint32_t sad_2d(const struct ps_cells * r, const struct ps_cells * c, int sx, int sy, int m, int xstep, int step)
 {
     uint32_t sad = 0;
-    int m = PS_SEARCH + 4;
-    for (int y = m; y < r->h - m; y += 4)
+    for (int y = m; y < r->h - m; y += step)
     {
         const uint16_t * a = r->px + y * r->w;
         const uint16_t * b = c->px + (y + sy) * c->w + sx;
-        for (int x = m; x < r->w - m; x += 2)
+        for (int x = m; x < r->w - m; x += xstep)
         {
             int d = a[x] - b[x];
             sad += ABS(d) >> 2;
         }
     }
     return sad;
+}
+
+/* projections may be one or two cells off; walk downhill in 2D; m = margin */
+static void walk(const struct ps_cells * ref, const struct ps_cells * cur, int * px, int * py, int m, int xstep, int step)
+{
+    int sx = *px, sy = *py;
+    uint32_t best = sad_2d(ref, cur, sx, sy, m, xstep, step);
+    for (int iter = 0; iter < 6; iter++)
+    {
+        int bx0 = sx, by0 = sy;
+        for (int j = -1; j <= 1; j++)
+            for (int i = -1; i <= 1; i++)
+            {
+                int tx = bx0 + i, ty = by0 + j;
+                if ((!i && !j) || ABS(tx) > PS_SEARCH || ABS(ty) > PS_SEARCH) continue;
+                uint32_t s = sad_2d(ref, cur, tx, ty, m, xstep, step);
+                if (s < best) { best = s; sx = tx; sy = ty; }
+            }
+        if (sx == bx0 && sy == by0) break;
+    }
+    *px = sx;
+    *py = sy;
 }
 
 /* only uses the int32 -> float helper, which any ML core exports to modules */
@@ -222,29 +243,44 @@ static float i64f(int64_t v)
     return neg ? -f : f;
 }
 
+static int isqrt(uint32_t v)
+{
+    uint32_t r = 0, b = 1u << 30;
+    while (b > v) b >>= 2;
+    while (b)
+    {
+        if (v >= r + b) { v -= r + b; r = (r >> 1) + b; }
+        else r >>= 1;
+        b >>= 2;
+    }
+    return r;
+}
+
 /* One Gauss-Newton (Lucas-Kanade) step, accumulated over one or more rectangles */
-struct lk { int64_t gxx, gxy, gyy, gxe, gye, e, gx, gy, ae; int n; };
+struct lk { int64_t gxx, gxy, gyy, gxe, gye, ee; int e, gx, gy, n; };
 
 /* gradients: x in the low half, y in the high half; then the difference */
-static void lk_diff(const uint16_t * a, const uint16_t * b, int w, int dx, int n, uint32_t w00, uint32_t w01, uint32_t w10, uint32_t w11, uint32_t * out)
+static void lk_diff(const uint16_t * a, const uint16_t * b, int w, int dx, int n, uint32_t w00, uint32_t w01, uint32_t w10, uint32_t w11, int kx, int ky, int jx, int jy, int sh, uint32_t * out)
 {
     const uint16_t * b1 = b + w;
     const uint16_t * up = a - w, * down = a + w;
     for (; n > 0; n--, a += dx, b += dx, b1 += dx, up += dx, down += dx)
     {
         uint32_t v = b[0] * w00 + b[1] * w01 + b1[0] * w10 + b1[1] * w11;
-        int gx = (a[1] - a[-1]) >> 2, gy = (*down - *up) >> 2;
+        int l = a[-1], r = a[1], u = *up, d = *down, m = a[0];
+        int gx = (r - l) >> sh, gy = (d - u) >> sh;
+        m += ((l + r - 2 * m) * kx + (u + d - 2 * m) * ky + (a[2] - a[-2] - 2 * (r - l)) * jx + (down[w] - up[-w] - 2 * (d - u)) * jy) >> 14;
         *out++ = (gx & 0xFFFF) | (uint32_t) gy << 16;
-        *out++ = ((int)(v >> 14) - a[0]) >> 2;
+        *out++ = ((int)(v >> 14) - m) >> sh;
     }
 }
 
 static void lk_sum(struct lk * s, const uint32_t * p, int n)
 {
-    int32_t gx = 0, gy = 0, e = 0, ae = 0;
+    int32_t gx = 0, gy = 0, e = 0;
     while (n > 0)
     {
-        int32_t xx = 0, xy = 0, yy = 0, xe = 0, ye = 0;
+        int32_t xx = 0, xy = 0, yy = 0, xe = 0, ye = 0, ee = 0;
         const uint32_t * end = p + MIN(n, 8) * 2;
         n -= 8;
         do
@@ -252,96 +288,195 @@ static void lk_sum(struct lk * s, const uint32_t * p, int n)
             uint32_t g = *p++;
             int16_t X = g, Y = g >> 16, E = *p++;
             xx += X * X; xy += X * Y; yy += Y * Y; xe += X * E; ye += Y * E;
-            gx += X; gy += Y; e += E; ae += ABS(E);
+            ee += E * E; gx += X; gy += Y; e += E;
         }
         while (p != end);
-        s->gxx += xx; s->gxy += xy; s->gyy += yy; s->gxe += xe; s->gye += ye;
+        s->gxx += xx; s->gxy += xy; s->gyy += yy; s->gxe += xe; s->gye += ye; s->ee += (uint32_t) ee;
     }
-    s->gx += gx; s->gy += gy; s->e += e; s->ae += ae;
+    s->gx += gx; s->gy += gy; s->e += e;
 }
 
-/* Rectangle in ref; dx,dy in 1/256 cells. Most of the time for alignment is spent here.
- * With a step, only every other column is used, which is enough as the cells are smooth. Gradients are halved and errors
- * divided by 4 (that is still below the noise), so that products of 8 pixels fit in
+/* Rectangle in ref; dx,dy in cells, with a fraction of 8 or 10 bits. Most of the time for
+ * alignment is spent here. Not every cell is needed, as they are smooth. Gradients are halved and errors
+ * divided by 4 (that is still below the noise; and less if there's not much contrast), so that products of 8 pixels fit in
  * 32 bits, whatever the picture is; lk_solve undoes this. */
-static void lk_add(struct lk * s, const struct ps_cells * r, const struct ps_cells * c, int x0, int y0, int x1, int y1, int dx, int dy, int step)
+static void lk_add(struct lk * s, const struct ps_cells * r, const struct ps_cells * c, int x0, int y0, int x1, int y1, int dx, int dy, int bits, int xstep, int step, int sh)
 {
-    int ix = dx >> 8, iy = dy >> 8;
-    int fx = dx & 255, fy = dy & 255;
-    int w = r->w, xstep = step > 1 ? 2 : 1, n = (x1 - x0) / xstep;
-    int w00 = (256 - fx) * (256 - fy) >> 2, w01 = fx * (256 - fy) >> 2;
-    int w10 = (256 - fx) * fy >> 2,         w11 = 16384 - w00 - w01 - w10;
+    int one = 1 << bits, down = 2 * bits - 14;
+    int ix = dx >> bits, iy = dy >> bits;
+    int fx = dx & (one - 1), fy = dy & (one - 1);
+    int w = r->w, n = (x1 - x0) / xstep;
+    int w00 = (one - fx) * (one - fy) >> down, w01 = fx * (one - fy) >> down;
+    int w10 = (one - fx) * fy >> down,         w11 = 16384 - w00 - w01 - w10;
+
+    /* interpolation makes cur softer, depending on the fraction; so do the same to ref */
+    int kx = fx * (one - fx) >> (down + 1), ky = fy * (one - fy) >> (down + 1);
+    int jx = kx * (one - 2 * fx) / (6 * one), jy = ky * (one - 2 * fy) / (6 * one);
 
     for (int y = y0; y < y1; y += step)
     {
         uint32_t buf[PS_CELLS_W * 2];
         const uint16_t * a = r->px + y * w + x0;
         const uint16_t * b = c->px + (y + iy) * w + ix + x0;
-        lk_diff(a, b, w, xstep, n, w00, w01, w10, w11, buf);
+        lk_diff(a, b, w, xstep, n, w00, w01, w10, w11, kx, ky, jx, jy, sh, buf);
         lk_sum(s, buf, n);
         s->n += n;
     }
 }
 
-static int lk_solve(const struct lk * s, int * dx, int * dy, int final, int * err)
+
+/* like the mean absolute difference; but a constant one (exposure flicker) doesn't matter */
+static int lk_err(float variance) { return isqrt((uint32_t)(int)(MAX(variance, 0.0f) * 0.64f)); }
+
+/* normal equations -> dx,dy */
+static int lk_move(float A, float B, float C, float D, float E, float one, int final, int err, int * dx, int * dy)
 {
-    if (!s->n) return 0;
-    float in = 1.0f / (float) s->n;
-    float in2 = in * 2.0f, in4 = in * 4.0f, in8 = in * 8.0f;     /* see lk_add */
-    float A = i64f(s->gxx) * in4, B = i64f(s->gxy) * in4, C = i64f(s->gyy) * in4;
-    float mean_e = i64f(s->e) * in4;         /* exposure flicker */
-    float D = i64f(s->gxe) * in8 - mean_e * i64f(s->gx) * in2;
-    float E = i64f(s->gye) * in8 - mean_e * i64f(s->gy) * in2;
     float det = A * C - B * B;
     float tr = A + C;
 
-    *err = (int)(i64f(s->ae) * in4);
-
     /* flat scene, or detail in one direction only? */
-    if (tr < 50.0f || det < tr * tr * 0.01f) return 0;
+    if (tr < (one > 256.0f ? 0.5f : 50.0f) || det < tr * tr * 0.01f) return 0;
 
     /* gradients no stronger than the mismatch: just noise, or not the same scene */
-    if (final && tr < 2.0f * (float) *err * (float) *err) return 0;
+    /* (large, very smooth cells: 0.5 is what pure noise gives) */
+    if (final && tr < (one > 256.0f ? 1.0f : 2.0f) * (float) err * (float) err) return 0;
 
     /* content moves by +d => cur(x + d + t) - ref = grad * t */
-    float tx = -(C * D - B * E) / det * 256.0f;
-    float ty = -(A * E - B * D) / det * 256.0f;
-    if (tx > 512.0f || tx < -512.0f || ty > 512.0f || ty < -512.0f) return 0;
+    float tx = -(C * D - B * E) / det * one;
+    float ty = -(A * E - B * D) / det * one;
+    if (ABS(tx) > 2.0f * one || ABS(ty) > 2.0f * one) return 0;
     *dx += (int)(tx + (tx < 0 ? -0.5f : 0.5f));
     *dy += (int)(ty + (ty < 0 ? -0.5f : 0.5f));
     return 1;
 }
 
-static int lk_step(const struct ps_cells * r, const struct ps_cells * c, int * dx, int * dy, int step, int final, int * err)
+static int lk_solve(const struct lk * s, int * dx, int * dy, float one, int sh, int final, int * err)
 {
-    int m = MAX(ABS(*dx >> 8), ABS(*dy >> 8)) + 3;
+    if (!s->n) return 0;
+    float in = 1.0f / (float) s->n;
+    float one_e = (float)(1 << sh), one_g = one_e * 0.5f;         /* see lk_add */
+    float in2 = in * one_g, in4 = in * one_g * one_g, in8 = in * one_g * one_e;
+    float A = i64f(s->gxx) * in4, B = i64f(s->gxy) * in4, C = i64f(s->gyy) * in4;
+    float mean_e = (float) s->e * in * one_e;       /* exposure flicker */
+    float D = i64f(s->gxe) * in8 - mean_e * (float) s->gx * in2;
+    float E = i64f(s->gye) * in8 - mean_e * (float) s->gy * in2;
+    *err = lk_err(i64f(s->ee) * in * one_e * one_e - mean_e * mean_e);
+    return lk_move(A, B, C, D, E, one, final, *err, dx, dy);
+}
+
+static int lk_step(const struct ps_cells * r, const struct ps_cells * c, int * dx, int * dy, int bits, int xstep, int step, int sh, int final, int * err)
+{
+    int m = MAX(ABS(*dx >> bits), ABS(*dy >> bits)) + 3;
     if (m * 2 + 32 > r->w || m * 2 + 32 > r->h) return 0;
     struct lk s = {0};
-    lk_add(&s, r, c, m, m, r->w - m, r->h - m, *dx, *dy, step);
-    return lk_solve(&s, dx, dy, final, err);
+    lk_add(&s, r, c, m, m, r->w - m, r->h - m, *dx, *dy, bits, xstep, step, sh);
+    return lk_solve(&s, dx, dy, (float)(1 << bits), sh, final, err);
+}
+
+/* ---- large cells, for photos: 4x4 pixels, so that one of them is PS_ONE * 4 = 10 bits */
+
+/* Sum of 4 pixels, packed */
+#define SUM4A(p) ((p[0] >> 2) + (((p[0] << 12) | (p[1] >> 4)) & 0x3FFF) + (((p[1] << 10) | (p[2] >> 6)) & 0x3FFF) + (((p[2] << 8) | (p[3] >> 8)) & 0x3FFF))
+#define SUM4B(p) ((((p[3] << 6) | (p[4] >> 10)) & 0x3FFF) + (((p[4] << 4) | (p[5] >> 12)) & 0x3FFF) + (((p[5] << 2) | (p[6] >> 14)) & 0x3FFF) + (p[6] & 0x3FFF))
+
+/* x0: multiple of 8, w: even */
+void ps_extract_cells4(const struct ps_geom * g, const void * frame, int x0, int y0, int w, int h, struct ps_cells * c)
+{
+    const uint8_t * line = (const uint8_t *) frame + y0 * g->pitch + x0 / 8 * 14;
+    uint16_t * out = c->px;
+    uint32_t sum[PS_CELLS_W];
+    c->w = w;
+    c->h = h;
+    for (int y = 0; y < h; y++, out += w)
+    {
+        for (int i = 0; i < 4; i++, line += g->pitch)
+        {
+            const uint16_t * p = (const uint16_t *) line;
+            uint32_t * s = sum, * end = sum + w;
+            if (!i) for (; s != end; s += 2, p += 7) { s[0]  = SUM4A(p); s[1]  = SUM4B(p); }
+            else    for (; s != end; s += 2, p += 7) { s[0] += SUM4A(p); s[1] += SUM4B(p); }
+        }
+        for (int x = 0; x < w; x++) out[x] = sum[x] >> 2;
+    }
+    smooth(c);
+    smooth(c);                          /* once would be better with much noise, more often without */
+}
+
+/* how much the numbers have to be scaled down (bits) for the sums in lk_sum */
+static int range_shift(const struct ps_cells * a, const struct ps_cells * b)
+{
+    int lo = 65535, hi = 0;
+    for (int i = 0; i < 2; i++, a = b)
+        for (const uint16_t * p = a->px, * end = p + a->w * a->h; p < end; p += 3)
+        {
+            int v = *p;
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+    return hi - lo < 12000 ? 0 : hi - lo < 24000 ? 1 : 2;
+}
+
+/* cells of 4x4 pixels, and not so many */
+int ps_register4(const struct ps_cells * ref, const struct ps_cells * cur, struct ps_shift * out)
+{
+    int32_t ax[PS_CELLS_W], ay[PS_CELLS_H], bx[PS_CELLS_W], by[PS_CELLS_H];
+    project(ref, ax, ay);
+    project(cur, bx, by);
+    int sx = match_1d(ax, bx, ref->w);
+    int sy = match_1d(ay, by, ref->h);
+    walk(ref, cur, &sx, &sy, MAX(ABS(sx), ABS(sy)) + 7, 1, 2);
+
+    int dx = sx * 1024, dy = sy * 1024, err = 0, sh = range_shift(ref, cur);
+    for (int i = 0; i < 2; i++)
+        if (!lk_step(ref, cur, &dx, &dy, 10, 1, 2, sh, i == 1, &err)) return 0;
+    if (ABS(dx - sx * 1024) > 1536 || ABS(dy - sy * 1024) > 1536) return 0;
+    out->dx = dx;
+    out->dy = dy;
+    out->err = err;
+    return 1;
 }
 
 int ps_refine(const struct ps_cells * ref, const struct ps_cells * cur, const int grad[2][2], struct ps_shift * out)
 {
-    enum { B = 16 };
-    int dx = out->dx / 2, dy = out->dy / 2, err = 0;        /* pixels -> cells */
-    for (int i = 0; i < 2; i++)
+    enum { B = 8, STEP = 2 };
+    int dx = out->dx, dy = out->dy, err = 0;
+    int sh = range_shift(ref, cur);
+    float noise = 16.0f * 16.0f / (float)(1 << sh) / (float)(1 << sh);
+    /* one step is enough, as this is done twice */
     {
-        struct lk s = {0};
+        /* Detail finer than the pixels looks different in each frame, and seems to move in
+         * other directions. Strong as it often is, it must not decide. So, each block counts
+         * according to how well it matches; brightness may be a little different in each. */
+        float A = 0, G = 0, C = 0, D = 0, E = 0, sum = 0, sum_e = 0;
+        int n = 0;
         for (int y = 0; y < ref->h; y += B)
             for (int x = 0; x < ref->w; x += B)
             {
                 int u = x + B / 2 - ref->w / 2, v = y + B / 2 - ref->h / 2;
-                int bx = dx + ((grad[0][0] * u + grad[0][1] * v) >> 8);
-                int by = dy + ((grad[1][0] * u + grad[1][1] * v) >> 8);
-                int x0 = MAX(x, 1), y0 = MAX(y, 1), x1 = MIN(x + B, ref->w - 2), y1 = MIN(y + B, ref->h - 2);
-                if (x0 + (bx >> 8) < 0 || y0 + (by >> 8) < 0 || x1 + (bx >> 8) > ref->w - 2 || y1 + (by >> 8) > ref->h - 2) continue;
-                lk_add(&s, ref, cur, x0, y0, x1, y1, bx, by, 4);
+                int bx = dx + ((grad[0][0] * u + grad[0][1] * v) >> 6);
+                int by = dy + ((grad[1][0] * u + grad[1][1] * v) >> 6);
+                int x0 = MAX(x, 2), y0 = MAX(y, 2), x1 = MIN(x + B, ref->w - 2), y1 = MIN(y + B, ref->h - 2);
+                if (x0 + (bx >> 10) < 0 || y0 + (by >> 10) < 0 || x1 + (bx >> 10) > ref->w - 2 || y1 + (by >> 10) > ref->h - 2) continue;
+                struct lk s = {0};
+                lk_add(&s, ref, cur, x0, y0, x1, y1, bx, by, 10, 1, STEP, sh);
+                float in = 1.0f / (float) s.n, gx = (float) s.gx * in, gy = (float) s.gy * in, e = (float) s.e * in;
+                float var = MAX(i64f(s.ee) * in - e * e, 0.0f), w = 1.0f / (var + noise);
+                A += w * (i64f(s.gxx) * in - gx * gx);
+                G += w * (i64f(s.gxy) * in - gx * gy);
+                C += w * (i64f(s.gyy) * in - gy * gy);
+                D += w * (i64f(s.gxe) * in - gx * e);
+                E += w * (i64f(s.gye) * in - gy * e);
+                sum += w; sum_e += w * var; n += s.n;
             }
-        if (s.n < ref->w * ref->h / 24 || !lk_solve(&s, &dx, &dy, i == 1, &err)) return 0;
+        if (n < ref->w * ref->h / STEP / 3) return 0;
+        /* units: see lk_add */
+        float norm = 1.0f / sum, one_e = (float)(1 << sh), one_g = one_e * 0.5f;
+        A *= norm * one_g * one_g; G *= norm * one_g * one_g; C *= norm * one_g * one_g; D *= norm * one_g * one_e; E *= norm * one_g * one_e;
+        err = lk_err(sum_e * norm * one_e * one_e);
+        if (!lk_move(A, G, C, D, E, 1024.0f, 1, err, &dx, &dy)) return 0;
     }
-    out->dx = dx * 2;
-    out->dy = dy * 2;
+    out->dx = dx;
+    out->dy = dy;
     out->err = err;
     return 1;
 }
@@ -357,27 +492,13 @@ int ps_register(const struct ps_cells * ref, const struct ps_cells * cur, int fi
     int sx = match_1d(ax, bx, ref->w);
     int sy = match_1d(ay, by, ref->h);
 
-    /* projections may be one or two cells off; walk downhill in 2D */
-    uint32_t best = sad_2d(ref, cur, sx, sy);
-    for (int iter = 0; iter < 6; iter++)
-    {
-        int bx0 = sx, by0 = sy;
-        for (int j = -1; j <= 1; j++)
-            for (int i = -1; i <= 1; i++)
-            {
-                int tx = bx0 + i, ty = by0 + j;
-                if ((!i && !j) || ABS(tx) > PS_SEARCH || ABS(ty) > PS_SEARCH) continue;
-                uint32_t s = sad_2d(ref, cur, tx, ty);
-                if (s < best) { best = s; sx = tx; sy = ty; }
-            }
-        if (sx == bx0 && sy == by0) break;
-    }
+    walk(ref, cur, &sx, &sy, PS_SEARCH + 4, 2, 4);
 
     /* fine: sub-pixel */
     int dx = sx * 256, dy = sy * 256;
     int err = 0;
     for (int i = 0; i < 3; i++)
-        if (!lk_step(ref, cur, &dx, &dy, i == 2 && fine ? 1 : 4, i == 2, &err)) return 0;
+        if (!lk_step(ref, cur, &dx, &dy, 8, i == 2 && fine ? 1 : 2, i == 2 && fine ? 1 : 4, 2, i == 2, &err)) return 0;
 
     if (ABS(dx - sx * 256) > 384 || ABS(dy - sy * 256) > 384) return 0;
 
@@ -433,19 +554,6 @@ void ps_channel_means(const struct ps_geom * g, const void * frame, int black, i
 }
 
 /* --------------------------------------------------------------- planning */
-
-static int isqrt(uint32_t v)
-{
-    uint32_t r = 0, b = 1u << 30;
-    while (b > v) b >>= 2;
-    while (b)
-    {
-        if (v >= r + b) { v -= r + b; r = (r >> 1) + b; }
-        else r >>= 1;
-        b >>= 2;
-    }
-    return r;
-}
 
 /* wrap into -half..half of the Bayer period */
 static int wrap(int d) { return ((d + PS_ONE) & (2 * PS_ONE - 1)) - PS_ONE; }

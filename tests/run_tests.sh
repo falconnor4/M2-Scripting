@@ -26,4 +26,4 @@ if command -v arm-none-eabi-gcc >/dev/null && command -v qemu-arm >/dev/null; th
 fi
 python3 test_cr2.py
 python3 test_jpeg.py
-[ "$1" = quick ] || { python3 test_hand.py; python3 test_core.py; }
+[ "$1" = quick ] || { python3 test_hand.py; python3 test_align.py; python3 test_core.py; }

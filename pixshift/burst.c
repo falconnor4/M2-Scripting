@@ -250,6 +250,10 @@ static struct
     int frame, frames;                  /* for progress */
 } B;
 
+/* for the log: where the time goes, in ms */
+static struct { int read, wait, decode, check, map, align, codes, encoder, write; } T;
+#define TIMED(what, code) do { int start_ms = get_ms_clock(); code; T.what += get_ms_clock() - start_ms; } while (0)
+
 static int stop_reason = 0;             /* the first one; see busy() */
 static int stop()
 {
@@ -331,14 +335,15 @@ static int decode_hw(const struct ps_cr2 * c, uint8_t * src, uint8_t * frame, ui
     volatile uint32_t * end = (volatile uint32_t *)(frame + c->width / 8 * 14 * c->height) - 1;
     *end = 0x5A5AA5A5;
     ps_evict_cache(evict_mem);
-    int ok = ps_hw_decode(c, src, frame) && *end != 0x5A5AA5A5;
+    int ok;
+    TIMED(decode, ok = ps_hw_decode(c, src, frame) && *end != 0x5A5AA5A5);
     ps_evict_cache(evict_mem);
 
     /* never trust it blindly */
     if (ok)
     {
         struct ps_cr2_in in = { read_nothing, 0, CACHEABLE(src), c->size };
-        ok = ps_cr2_check(c, &in, CACHEABLE(frame), mem, CHECK_ROWS);
+        TIMED(check, ok = ps_cr2_check(c, &in, CACHEABLE(frame), mem, CHECK_ROWS));
     }
     if (!hw_tried) FIO_RemoveFile(HW_TRYING);
     hw_tried = 1;
@@ -353,7 +358,7 @@ static int read_photo(int num, const struct ps_cr2 * c, uint8_t * dst, int (*go_
     FILE * f = FIO_OpenFile(name, O_RDONLY | O_SYNC);
     if (!f) return 0;
     FIO_SeekSkipFile(f, c->offset, SEEK_SET);
-    int size = c->size, pos = 0;
+    int size = c->size, pos = 0, start_ms = get_ms_clock();
     while (pos < size)
     {
         int n = MIN(size - pos, 4 * 1024 * 1024);
@@ -361,6 +366,7 @@ static int read_photo(int num, const struct ps_cr2 * c, uint8_t * dst, int (*go_
         pos += n;
     }
     FIO_CloseFile(f);
+    T.read += get_ms_clock() - start_ms;
     return pos == size;
 }
 
@@ -412,7 +418,9 @@ static int decode(int num, const struct ps_cr2 * c, uint8_t * src, uint8_t * fra
     int ok = 0;
     if (src)
     {
-        if (!(ahead.state ? ahead_finish(ahead.num != num) : read_photo(num, c, src, decode_progress))) return 0;
+        int have;
+        TIMED(wait, have = ahead.state ? ahead_finish(ahead.num != num) : read_photo(num, c, src, decode_progress));
+        if (!have) return 0;
         int hw = hw_allowed();
         if (hw && decode_hw(c, src, frame, mem, evict_mem)) { hw_reads++; return 1; }
         struct ps_cr2_in in = { read_nothing, 0, CACHEABLE(src), c->size };
@@ -578,7 +586,7 @@ static int hj_lines(int band) { return MIN(BAND_LINES, hj.H - band * BAND_LINES)
 static int hj_next(struct ps_output * o, int n)
 {
     int size = 0, start, end;
-    if (hj.running) size = ps_hw_jpeg_finish();
+    if (hj.running) TIMED(encoder, size = ps_hw_jpeg_finish());
     int had = hj.running;
     hj.running = 0;
     if (had && !size) return 0;
@@ -595,9 +603,8 @@ static int hj_next(struct ps_output * o, int n)
 
     /* most of it goes directly to the card, from an aligned address */
     while (start < end && ((uintptr_t)(p + start) & 63)) o->buf[o->used++] = p[start++];
-    ps_out_flush(o);
     int len = (end - start) & ~511;
-    if (o->ok && len && FIO_WriteFile(o->f, p + start, len) != len) o->ok = 0;
+    TIMED(write, ps_out_flush(o); if (o->ok && len && FIO_WriteFile(o->f, p + start, len) != len) o->ok = 0);
     for (start += len; start < end; ) o->buf[o->used++] = p[start++];
     o->buf[o->used++] = 0xFF;
     o->buf[o->used++] = hj_lines(n) > 0 ? 0xD0 + ((n - 1) & 7) : 0xD9;
@@ -741,6 +748,7 @@ static const char * fuse(const struct job * job)
 
     memset(&B, 0, sizeof(B));
     hw_reads = 0;
+    memset(&T, 0, sizeof(T));
     B.buf = fio_malloc(WRITE_SIZE);
     if (!B.buf) return "Not enough memory";
 
@@ -834,8 +842,8 @@ static const char * fuse(const struct job * job)
         {
             int16_t * line = (int16_t *)(work2 + PS_CR2_WORK + STAGING);
             if (k == 0) find_levels(c, frame, line);
-            pt_make_map(&s->g, frame, s->black, &s->map[k], line);
-            ok = pt_align(s, k, frame, (uint16_t *) work);
+            TIMED(map, pt_make_map(&s->g, frame, s->black, &s->map[k], line));
+            TIMED(align, ok = pt_align(s, k, frame, (uint16_t *) work));
         }
         s->usable[k] = ok;
         if (!ok)
@@ -844,7 +852,7 @@ static const char * fuse(const struct job * job)
             if (k == 0) { msg = "Can't read the first photo"; goto end; }
             continue;
         }
-        pt_encode(&s->g, frame, CACHEABLE(slot), B.lut);
+        TIMED(codes, pt_encode(&s->g, frame, CACHEABLE(slot), B.lut));
         s->data[k] = CACHEABLE(slot);
         s->first[k] = 0;
         s->lines[k] = s->g.height;
@@ -863,6 +871,8 @@ static const char * fuse(const struct job * job)
     if (!use_hj) hj_mem = 0;
 
     int used = pt_prepare(s);
+    LOG("ms: read %d (waited %d), decode %d, check %d, map %d, align %d, convert %d",
+        T.read, T.wait, T.decode, T.check, T.map, T.align, T.codes);
     LOG("aligned: %d of %d%s", used, s->n, B.spill ? ", frames on card" : "");
     if (used < 2) { msg = "Photos could not be aligned\n(blurred, or too different)"; goto end; }
 
@@ -899,7 +909,7 @@ static const char * fuse(const struct job * job)
         msg = render(out_num, work, work2, W, H);
     }
     int t2 = get_ms_clock();
-    LOG("render: %s, %d ms", msg ? msg : "ok", t2 - t1);
+    LOG("render: %s, %d ms; waited for encoder %d, card %d; tile %d", msg ? msg : "ok", t2 - t1, T.encoder, T.write, B.out.tile_w);
 
     if (!msg)
     {
