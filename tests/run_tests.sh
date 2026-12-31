@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 P=../pixshift
 SRC1="arm_check.c $P/ps_core.c $P/ps_jpeg.c"
-SRC2="tiles_check.c $P/ps_core.c $P/ps_tiles.c"
+SRC2="tiles_check.c $P/ps_core.c $P/ps_tiles.c $P/ps_jpeg.c"
 for i in 1 2; do
     eval SRC=\$SRC$i
     gcc -O2 -fno-strict-aliasing -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover -o "$T/host$i" $SRC

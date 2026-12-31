@@ -76,10 +76,12 @@ struct pt_out
     uint16_t * raw;                     /* PT_TILE_H * scale rows of w * scale pixels, or 0; codes * 64 */
     uint16_t * green;                   /* same */
     uint16_t * rb[2];                   /* half of that in both directions */
+    uint32_t * yuv;                     /* finished colours, UYVY (U, V signed), same size, or 0; needs color */
+    const struct ps_color * color;
 };
 
 void pt_out_init(const struct pt_set * s, struct pt_out * o, int scale);
-#define PT_TILE_MEM 8192
+#define PT_TILE_MEM 10240
 /* render lines y ... y + PT_TILE_H - 1 (sensor lines, relative to y0) */
 void pt_render_band(const struct pt_set * s, struct pt_out * o, int y, void * mem);
 /* after pt_out_init */

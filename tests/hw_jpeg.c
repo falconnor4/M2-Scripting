@@ -8,6 +8,7 @@
 #define ps_jpeg_uyvy hw_uyvy
 #define ps_color_rows hw_rows
 #define ps_color_codes hw_codes
+#define ps_color_uyvy hw_color_uyvy
 #define ps_color_init hw_init
 #define ps_color_init_codes hw_init_codes
 #define ps_wb_from_kelvin hw_wb

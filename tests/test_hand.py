@@ -4,7 +4,7 @@ import ctypes as C, numpy as np, os, sys, subprocess, tempfile, multiprocessing
 from PIL import Image
 here = os.path.dirname(os.path.abspath(__file__)); tmp = tempfile.mkdtemp()
 so = os.path.join(tmp, "t.so")
-subprocess.check_call(["gcc", "-O2", "-fno-strict-aliasing", "-shared", "-fPIC", "-o", so] + os.environ.get("DEFS", "").split() + [os.path.join(here, "../pixshift", f) for f in ("ps_core.c", "ps_tiles.c")])
+subprocess.check_call(["gcc", "-O2", "-fno-strict-aliasing", "-shared", "-fPIC", "-o", so] + os.environ.get("DEFS", "").split() + [os.path.join(here, "../pixshift", f) for f in ("ps_core.c", "ps_tiles.c", "ps_jpeg.c")])
 L = C.CDLL(so)
 OS, W, H, B = 4, 1200, 880, 2048
 RGGB = 0x02010100
@@ -75,7 +75,7 @@ def fuse(frames, scale, raw=True, jpg=False, noise0=8):
     bufs = [np.zeros((h, w), np.uint16), np.zeros((h, w), np.uint16), np.zeros((h // 2, w // 2), np.uint16), np.zeros((h // 2, w // 2), np.uint16)]
     if raw: o.raw = bufs[0].ctypes.data
     if jpg: o.green = bufs[1].ctypes.data; o.rb[0] = bufs[2].ctypes.data; o.rb[1] = bufs[3].ctypes.data
-    tm = C.create_string_buffer(8192); L.pt_init_mem(C.byref(o), tm); res = [[], [], [], []]
+    tm = C.create_string_buffer(10240); L.pt_init_mem(C.byref(o), tm); res = [[], [], [], []]
     for y in range(0, o.h, 16):
         L.pt_render_band(C.byref(s), C.byref(o), y, tm)
         for i, q in enumerate(bufs): L.pt_decode_row(C.byref(s), C.c_void_p(q.ctypes.data), q.size); res[i].append(q.copy())

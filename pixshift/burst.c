@@ -589,9 +589,11 @@ static const char * render(int num, uint8_t * work, uint8_t * work2, int W, int 
     uint8_t * planes = (uint8_t *)(work2 + (want_dng ? band * 2 : 0));
     if (want_jpeg)
     {
-        B.out.green = green;
+        /* the hardware takes finished colours, directly from the CPU's cache */
+        B.out.green = hj.on ? 0 : green;
         B.out.rb[0] = green + band;
         B.out.rb[1] = green + band + band / 4;
+        B.out.color = &B.color;
         B.out.sharpen = ps_out_sharpen * 10;
         ps_color_init(&B.color, raw_info.color_matrix1, gain_r, gain_b, B.s.black, B.s.out_white);
         ps_color_init_codes(&B.color, B.s.offset, B.s.white - B.s.black + B.s.offset);
@@ -619,6 +621,8 @@ static const char * render(int num, uint8_t * work, uint8_t * work2, int W, int 
             loaded = y + rows;
         }
 
+        int line = y * S % BAND_LINES;
+        B.out.yuv = want_jpeg && hj.on ? (uint32_t *) hj.yuv[hj.band & 1] + line * (W / 2) : 0;
         pt_render_band(&B.s, &B.out, y, work);
 
         if (want_dng)
@@ -629,7 +633,14 @@ static const char * render(int num, uint8_t * work, uint8_t * work2, int W, int 
                 ps_pack_line_dng(B.out.raw + i * W, W, dng.buf + dng.used);
                 dng.used += row_size;
             }
-        if (want_jpeg)
+        if (want_jpeg && hj.on)
+        {
+            int last = y + PT_TILE_H >= B.out.h;
+            msg = "";
+            if ((line + PT_TILE_H * S == BAND_LINES || last)
+                && (!hj_next(&jpg, hj.band++) || (last && !hj_next(&jpg, hj.band)))) { hj.failed = 1; goto end; }
+        }
+        else if (want_jpeg)
             for (int Y = 0; Y < PT_TILE_H * S; Y += 16)
             {
                 uint8_t * cb = planes + 16 * W, * cr = cb + 4 * W;
@@ -637,16 +648,7 @@ static const char * render(int num, uint8_t * work, uint8_t * work2, int W, int 
                     ps_color_codes(&B.color, green + (Y + i) * W, green + (Y + i + 1) * W,
                         B.out.rb[0] + (Y + i) / 2 * (W / 2), B.out.rb[1] + (Y + i) / 2 * (W / 2), W,
                         planes + i * W, planes + (i + 1) * W, cb + i / 2 * W / 2, cr + i / 2 * W / 2);
-                if (!hj.on) { ps_jpeg_blocks(&jpg, &B.jpeg, planes, W); continue; }
-
-                int line = y * S + Y;
-                uint32_t * dst = (uint32_t *) hj.yuv[hj.band & 1] + line % BAND_LINES * (W / 2);
-                for (int i = 0; i < 16; i++, dst += W / 2)
-                    ps_jpeg_uyvy(planes + i * W, cb + i / 2 * W / 2, cr + i / 2 * W / 2, W, dst);
-                line += 16;
-                if (line % BAND_LINES && line < H) continue;
-                msg = "";
-                if (!hj_next(&jpg, hj.band++) || (line == H && !hj_next(&jpg, hj.band))) { hj.failed = 1; goto end; }
+                ps_jpeg_blocks(&jpg, &B.jpeg, planes, W);
             }
 
         msg = "Write error (card full?)";

@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../pixshift/ps_tiles.h"
+#include "../pixshift/ps_jpeg.h"
 
 #define N 5
 static uint32_t hash(uint32_t x) { x ^= x >> 16; x *= 0x45d9f3b; x ^= x >> 16; x *= 0x45d9f3b; return x ^ (x >> 16); }
@@ -17,6 +18,28 @@ static int scene(int x, int y)          /* 1/256 px */
         v += ((P(i,j) * (256-fx) + P(i+1,j) * fx) * (256-fy) + (P(i,j+1) * (256-fx) + P(i+1,j+1) * fx) * fy) >> 16;
     }
     return 2048 + v * 2;
+}
+
+/* The fast way to finished colours must give the same as the slow one, except for rounding.
+ * Colours out of range, too: contrast is much higher than in the scene. Returns the worst difference */
+static int compare(const struct ps_color * c, const uint16_t * g, uint16_t * const rb[2], const uint32_t * yuv, int W, int H, int64_t * total)
+{
+    int worst = 0;
+    uint8_t * y = malloc(W * 2), * cb = malloc(W / 2), * cr = malloc(W / 2); uint32_t * line = malloc(W * 2);
+    for (int i = 0; i < H; i++)
+    {
+        int e = i & ~1;
+        ps_color_codes(c, g + e * W, g + (e + 1) * W, rb[0] + e / 2 * (W / 2), rb[1] + e / 2 * (W / 2), W, y, y + W, cb, cr);
+        ps_jpeg_uyvy(y + (i & 1) * W, cb, cr, W, line);
+        for (int x = 0; x < W * 2; x++)
+        {
+            int d = abs(((int8_t *) line)[x] - ((const int8_t *)(yuv + i * (W / 2)))[x]);
+            if (x & 1) d = abs(((uint8_t *) line)[x] - ((const uint8_t *)(yuv + i * (W / 2)))[x]);
+            *total += d; if (d > worst) worst = d;
+        }
+    }
+    free(y); free(cb); free(cr); free(line);
+    return worst;
 }
 
 static int run(int W, int H, int x1, int y1, int partial)
@@ -54,6 +77,11 @@ static int run(int W, int H, int x1, int y1, int partial)
         struct pt_out o; memset(&o, 0, sizeof(o)); pt_out_init(&s, &o, scale); o.sharpen = 50; pt_init_mem(&o, mem);
         int band = o.w * scale * PT_TILE_H * scale; uint32_t sum = 0; int64_t err = 0;
         o.raw = malloc(band * 2); o.green = malloc(band * 2); o.rb[0] = malloc(band / 2); o.rb[1] = malloc(band / 2);
+        static const int32_t matrix[18] = {6602,10000, -841,10000, -939,10000, -4472,10000, 12458,10000, 2247,10000, -975,10000, 2039,10000, 6148,10000};
+        static struct ps_color color;
+        ps_color_init(&color, matrix, 8000, 6000, pass == 2 ? 4000 : 2048, pass == 2 ? 8000 : 15000);
+        ps_color_init_codes(&color, s.offset + (pass == 2 ? 1952 : 0), s.white - s.black + s.offset);
+        o.color = &color; o.yuv = malloc(band * 2); uint32_t ysum = 0; int64_t diff = 0; int worst = 0;
         for (int y = 0; y < o.h; y += PT_TILE_H)
         {
             uint8_t * part[N];
@@ -64,6 +92,9 @@ static int run(int W, int H, int x1, int y1, int partial)
                 s.data[k] = part[k]; s.first[k] = a; s.lines[k] = b - a;
             }
             pt_render_band(&s, &o, y, mem);
+            int d = compare(&color, o.green, o.rb, o.yuv, o.w * scale, PT_TILE_H * scale, &diff);
+            if (d > worst) worst = d;
+            for (int i = 0; i < band / 2; i++) ysum = ysum * 31 + o.yuv[i];
             for (int k = 0; k < N && partial; k++) { free(part[k]); s.data[k] = tmp[k]; s.first[k] = 0; s.lines[k] = H; }
             for (int i = 0; i < band; i++) sum += (o.raw[i] >> 4) + (o.green[i] >> 4);
             for (int i = 0; i < band / 4; i++) sum += (o.rb[0][i] >> 4) + (o.rb[1][i] >> 4);
@@ -75,7 +106,8 @@ static int run(int W, int H, int x1, int y1, int partial)
         /* rounded a lot: floats may differ in the last bit */
         int mean = err / ((o.w * scale + 6) / 7 * (o.h / PT_TILE_H));
         printf(" x%d%s: %dx%d mean %u error %d rejected %d;", scale, pass == 1 ? " single" : "", o.w, o.h, (unsigned)(sum / (band * 5 / 2) * 4), mean, o.rejected);
-        free(o.raw); free(o.green); free(o.rb[0]); free(o.rb[1]);
+        printf(" yuv %08x max diff %d avg %d/1000;", (unsigned) ysum, worst, (int)(diff * 1000 / ((int64_t) band * 2 * (o.h / PT_TILE_H))));
+        free(o.yuv); free(o.raw); free(o.green); free(o.rb[0]); free(o.rb[1]);
         if (pass == 1) single = mean;
         if (pass == 2 && mean * 5 > single * 4) { printf(" not much better than a single frame\n"); return 0; }
     }

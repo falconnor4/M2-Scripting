@@ -183,7 +183,14 @@ void ps_color_init_codes(struct ps_color * c, int offset, int range)
         /* code 255 * 64, squared, is 16256 << 14 */
         c->sq[i] = (int)((float) c->wb[i] * (float) range / 16256.0f + 0.5f);       /* Q12 */
         c->sub[i] = (offset * c->wb[i]) >> 12;
+        c->sq[i] = MIN(c->sq[i], 32767);
+        c->k[5 + i] = (c->m[i][0] & 0xFFFF) | (uint32_t) c->m[i][2] << 16;
     }
+    c->k[0] = c->sq[1];
+    c->k[1] = c->sq[0] | c->sq[2] << 16;
+    c->k[2] = -c->sub[1] * 1024; c->k[3] = -c->sub[0] * 1024; c->k[4] = -c->sub[2] * 1024;
+    c->k[8] = 77 | 150 << 16;
+    c->k[9] = 29 | 144 << 16;
     for (int i = 0; i < 2048; i++)
     {
         int v = i * 8 + 4, l = ((((v * v) >> 14) * c->sq[1]) >> 12) - c->sub[1];
@@ -266,6 +273,190 @@ void ps_color_codes(const struct ps_color * c, const uint16_t * g0, const uint16
         }
         g0 += n; g1 += n; y0 += n; y1 += n;
     }
+}
+
+typedef char check_color[__builtin_offsetof(struct ps_color, tone) - __builtin_offsetof(struct ps_color, k) == 40 ? 1 : -1];
+
+#if defined(__arm__) && !defined(__thumb__)
+/* About 90 instructions for 4 pixels; the compiler needs 130. See below for what it does.
+ * r0: green, r1: red and blue, r2: dst, r3: stride, r4: tone (constants before it), r5: curve; [sp]: end */
+__attribute__((naked, noinline)) static void color_loop(const uint16_t * g, const uint16_t * rb, uint32_t * dst, int stride,
+                                                        const uint8_t * tone, const uint8_t * curve, const uint16_t * end)
+{
+    asm("push   {r4-r11, lr}\n"
+        "ldr    r4, [sp, #36]\n"
+        "ldr    r5, [sp, #40]\n"
+        "ldr    r6, [sp, #44]\n"
+        "push   {r6}\n"
+        "1:\n"
+        "ldr    r6, [r0]\n"
+        "ldr    r7, [r0, #256]\n"
+        "ldrh   r8, [r1, #128]\n"               /* blue */
+        "ldrh   r9, [r1], #2\n"                 /* red */
+        "add    r6, r6, r7\n"
+        "add    r6, r6, r6, lsl #16\n"
+        "mov    r6, r6, lsr #18\n"              /* green, average of 4 */
+        "ldrb   r10, [r4, r6, lsr #3]\n"
+        "ldr    r11, [r4, #-40]\n"
+        "smulbb r6, r6, r6\n"
+        "ldr    r12, [r4, #-32]\n"
+        "smulbb r9, r9, r9\n"
+        "smlawb r6, r6, r11, r12\n"
+        "ldr    r11, [r4, #-36]\n"
+        "ldr    r12, [r4, #-28]\n"
+        "smulbb r8, r8, r8\n"
+        "ldr    r14, [r4, #-24]\n"
+        "smlawb r9, r9, r11, r12\n"
+        "cmp    r6, #0xFF0000\n"
+        "smlawt r8, r8, r11, r14\n"
+        "movge  r6, #0xFF0000\n"
+        "cmp    r9, #0xFF0000\n"
+        "ldr    r11, [r4, #-20]\n"
+        "movge  r9, #0xFF0000\n"
+        "cmp    r8, #0xFF0000\n"
+        "ldr    r12, [r4, #-16]\n"
+        "movge  r8, #0xFF0000\n"
+        "sub    r9, r9, r6\n"
+        "sub    r8, r8, r6\n"
+        "smulwb r7, r9, r11\n"
+        "ldr    r14, [r4, #-12]\n"
+        "smlawt r7, r8, r11, r7\n"
+        "smulwb r11, r9, r12\n"
+        "mov    r6, r6, asr #10\n"
+        "smlawt r11, r8, r12, r11\n"
+        "smulwb r12, r9, r14\n"
+        "add    r7, r6, r7, asr #6\n"           /* red */
+        "smlawt r12, r8, r14, r12\n"
+        "add    r11, r6, r11, asr #6\n"         /* green */
+        "orr    r14, r7, r11\n"
+        "add    r12, r6, r12, asr #6\n"         /* blue */
+        "orr    r14, r14, r12\n"
+        "movs   r14, r14, lsr #14\n"
+        "bne    3f\n"
+        "2:\n"
+        "ldrb   r7, [r5, r7, lsr #2]\n"
+        "ldrb   r11, [r5, r11, lsr #2]\n"
+        "ldr    r14, [r4, #-8]\n"
+        "ldrb   r12, [r5, r12, lsr #2]\n"
+        "smulbb r6, r7, r14\n"
+        "ldr    r8, [r4, #-4]\n"
+        "smlabt r6, r11, r14, r6\n"
+        "mov    r14, #182\n"
+        "smlabb r6, r12, r8, r6\n"
+        "ldr    r9, [r0, #256]\n"
+        "add    r6, r6, #128\n"
+        "rsb    r10, r10, r6, lsr #8\n"         /* what to add to green */
+        "sub    r6, r6, #324\n"
+        "rsb    r12, r6, r12, lsl #8\n"
+        "rsb    r7, r6, r7, lsl #8\n"
+        "smulwt r12, r12, r8\n"
+        "ldr    r8, [r0], #4\n"
+        "smulwb r7, r7, r14\n"
+        "add    r10, r10, #256\n"
+        "and    r12, r12, #255\n"
+        "add    r10, r10, r10, lsl #16\n"
+        "and    r7, r7, #255\n"
+        "sub    r12, r12, #0x10000\n"
+        "add    r12, r12, r7, lsl #16\n"        /* U, V */
+        "mov    r7, r8, lsl #16\n"
+        "ldrb   r8, [r4, r8, lsr #19]\n"
+        "mov    r11, r9, lsl #16\n"
+        "ldrb   r7, [r4, r7, lsr #19]\n"
+        "ldrb   r9, [r4, r9, lsr #19]\n"
+        "ldrb   r11, [r4, r11, lsr #19]\n"
+        "add    r8, r10, r8, lsl #16\n"
+        "add    r8, r8, r7\n"                   /* 256 + Y, two of them */
+        "add    r9, r10, r9, lsl #16\n"
+        "add    r9, r9, r11\n"
+        "and    r7, r8, r9\n"
+        "tst    r7, #0x100\n"
+        "tstne  r7, #0x1000000\n"
+        "beq    4f\n"
+        "5:\n"
+        "ldr    r7, [sp]\n"
+        "add    r9, r12, r9, lsl #8\n"
+        "add    r8, r12, r8, lsl #8\n"
+        "cmp    r0, r7\n"
+        "str    r9, [r2, r3]\n"
+        "str    r8, [r2], #4\n"
+        "bne    1b\n"
+        "add    sp, sp, #4\n"
+        "pop    {r4-r11, pc}\n"
+
+        "3:\n"                                  /* colours out of range */
+        "bic    r7, r7, r7, asr #31\n"
+        "bic    r11, r11, r11, asr #31\n"
+        "bic    r12, r12, r12, asr #31\n"
+        "cmp    r7, #0x4000\n"
+        "movge  r7, #0x3FC0\n"
+        "cmp    r11, #0x4000\n"
+        "movge  r11, #0x3FC0\n"
+        "cmp    r12, #0x4000\n"
+        "movge  r12, #0x3FC0\n"
+        "b      2b\n"
+
+        "4:\n"                                  /* brightness out of range */
+        ".macro limit reg, pos\n"
+        "mov    r7, \\reg, lsl #22 - \\pos\n"
+        "mov    r7, r7, lsr #22\n"
+        "bic    \\reg, \\reg, r7, lsl #\\pos\n"
+        "cmp    r7, #256\n"
+        "movlt  r7, #256\n"
+        "cmp    r7, #512\n"
+        "movge  r7, #508\n"
+        "orrge  r7, r7, #3\n"
+        "orr    \\reg, \\reg, r7, lsl #\\pos\n"
+        ".endm\n"
+        "limit  r8, 0\n"
+        "limit  r8, 16\n"
+        "limit  r9, 0\n"
+        "limit  r9, 16\n"
+        ".purgem limit\n"
+        "b      5b\n");
+}
+#else
+#define MULW(a, b) ((int)(((int64_t)(a) * (int16_t)(b)) >> 16))
+static void color_loop(const uint16_t * g, const uint16_t * rb, uint32_t * dst, int stride,
+                       const uint8_t * tone, const uint8_t * curve, const uint16_t * end)
+{
+    const int row = PS_COLOR_ROW / 2;
+    const int32_t * k = (const int32_t *) tone - 10;
+    for (; g < end; g += 2, rb++, dst++)
+    {
+        int a = (g[0] + g[1] + g[row] + g[row + 1]) >> 2, base = tone[a >> 3];
+
+        /* linear, Q10; all limited to where green clips, to keep highlights white */
+        int G = MULW(a * a, k[0]) + k[2];
+        int R = MULW(rb[0] * rb[0], k[1]) + k[3];
+        int B = MULW(rb[row / 2] * rb[row / 2], k[1] >> 16) + k[4];
+        G = MIN(G, 0xFF0000); R = MIN(R, 0xFF0000) - G; B = MIN(B, 0xFF0000) - G;
+        G >>= 10;
+
+        /* matrix rows add up to 1 */
+        int c[3];
+        for (int i = 0; i < 3; i++)
+        {
+            int v = G + ((MULW(R, k[5 + i]) + MULW(B, k[5 + i] >> 16)) >> 6);
+            c[i] = curve[(v < 0 ? 0 : v > 16383 ? 0x3FC0 : v) >> 2];
+        }
+        int Y = 77 * c[0] + 150 * c[1] + 29 * c[2] + 128;       /* Q8 */
+        base = (Y >> 8) - base;
+        Y -= 324;                                               /* rounding */
+        uint32_t uv = (MULW((c[2] << 8) - Y, 144) & 255) | (MULW((c[0] << 8) - Y, 182) & 255) << 16;
+
+        /* detail comes from green, through the tone curve */
+        for (int i = 0; i < 2; i++)
+        {
+            int y0 = base + tone[g[i * row] >> 3], y1 = base + tone[g[i * row + 1] >> 3];
+            dst[i * stride / 4] = uv | COERCE(y0, 0, 255) << 8 | (uint32_t) COERCE(y1, 0, 255) << 24;
+        }
+    }
+}
+#endif
+
+void ps_color_uyvy(const struct ps_color * c, const uint16_t * g, const uint16_t * rb, int n, uint32_t * dst, int stride)
+{
+    color_loop(g, rb, dst, stride, c->tone, c->curve, g + n * 2);
 }
 
 /* ------------------------------------------------------------------- JPEG */

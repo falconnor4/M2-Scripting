@@ -6,6 +6,7 @@
  * only, covariance from a table, and a single division. */
 
 #include "ps_tiles.h"
+#include "ps_jpeg.h"
 
 #pragma GCC optimize ("O2")
 
@@ -41,6 +42,23 @@ void pt_make_map(const struct ps_geom * g, const void * frame, int black, struct
         for (int i = 0; i < PT_BLOCK; i += 8)       /* two pairs of lines are enough */
         {
             const uint8_t * p = (const uint8_t *) frame + (y0 + y * PT_BLOCK + i) * g->pitch;
+            if (!(x0 & 7))
+            {
+                /* pixels 0, 1, 4 and 5 of 8 are needed, and these are always at the same place */
+                const uint16_t * a = (const uint16_t *)(p + x0 / 8 * 14), * b = a + g->pitch / 2;
+                for (int x = 0; x < m->w; x++)
+                {
+                    int s = 0;
+                    for (int j = 0; j < 2; j++, a += 7, b += 7)
+                    {
+                        #define FOUR(p) s += (p[0] >> 2) + ((p[0] & 3) << 12 | p[1] >> 4) + ((p[3] & 0xFF) << 6 | p[4] >> 10) + ((p[4] & 0x3FF) << 4 | p[5] >> 12);
+                        FOUR(a) FOUR(b)
+                        #undef FOUR
+                    }
+                    out[x] += MAX((s >> 3) - black * 2, 0);
+                }
+                continue;
+            }
             ps_unpack_line(p, g->width, l0);
             ps_unpack_line(p + g->pitch, g->width, l1);
             const int16_t * a = l0 + x0, * b = l1 + x0;
@@ -463,6 +481,7 @@ struct mem
     int16_t cov[COV_SIZE], sharp[COV_SIZE];
     uint16_t recip[64];
     struct filter f[40];                /* 16 raw, 16 green, 8 red and blue */
+    uint8_t line[7 * PS_COLOR_ROW];     /* 4 rows of green, 2 half rows of red, and of blue; + alignment */
 };
 typedef char check_mem[sizeof(struct mem) <= PT_TILE_MEM ? 1 : -1];
 
@@ -495,6 +514,53 @@ static inline int32_t recip(const uint16_t * table, uint32_t v)
     uint32_t r = table[(v >> 9) - 64];                  /* 2^30 / v, first guess */
     r = (r * (0x8000 - ((v * r) >> 16))) >> 14;
     return n >= 3 ? r << (n - 3) : r >> (3 - n);
+}
+
+#define UNROLL _Pragma("GCC unroll 8")
+static inline __attribute__((always_inline)) void solve(const struct mem * m, const struct near * q, const int nb,
+    const int16_t * target, int32_t * a, int32_t * b, int32_t * sum_a, int32_t * sum_b)
+{
+    /* K = L D L'; two right hand sides: covariance to the target, and ones.
+     * K, L, D: Q14, solutions: Q12 */
+    int32_t L[TAPS][TAPS], U[TAPS], inv[TAPS];
+    UNROLL for (int j = 0; j < nb; j++)
+    {
+        int x = q[j].dx, y = q[j].dy;
+        int32_t s, sa = target[COV(q[j].d2)] << 12, sb = Q14 << 12;
+        UNROLL for (int i = 0; i < j; i++)
+        {
+            int dx = x - q[i].dx, dy = y - q[i].dy;
+            s = m->cov[COV(dx * dx + dy * dy)] << 14;
+            UNROLL for (int k = 0; k < i; k++) s -= U[k] * L[i][k];
+            U[i] = s >> 14;
+        }
+        s = (Q14 + Q14 / 100 * 3) << 14;
+        UNROLL for (int i = 0; i < j; i++)
+        {
+            int32_t l = (U[i] * inv[i]) >> 13;
+            s -= U[i] * l;
+            sa -= l * a[i]; sb -= l * b[i];
+            L[j][i] = l;
+        }
+        inv[j] = recip(m->recip, MAX(s >> 14, 256));    /* Q13 */
+        a[j] = sa >> 14; b[j] = sb >> 14;
+    }
+    int32_t ta = 0, tb = 0;
+    UNROLL for (int j = nb - 1; j >= 0; j--)
+    {
+        int32_t sa = a[j] * (inv[j] >> 2), sb = b[j] * (inv[j] >> 2);       /* Q23 */
+        sa *= 8; sb *= 8;                                                   /* Q26 */
+        UNROLL for (int k = j + 1; k < nb; k++) { sa -= L[k][j] * a[k]; sb -= L[k][j] * b[k]; }
+        ta += a[j] = sa >> 14;
+        tb += b[j] = sb >> 14;
+    }
+    *sum_a = ta; *sum_b = tb;
+}
+
+static __attribute__((noinline)) void solve_few(const struct mem * m, const struct near * q, int nb,
+    const int16_t * target, int32_t * a, int32_t * b, int32_t * sum_a, int32_t * sum_b)
+{
+    solve(m, q, nb, target, a, b, sum_a, sum_b);
 }
 
 /* Best linear prediction (kriging) from the nearest samples, given how similar
@@ -531,40 +597,9 @@ static void plan(const struct mem * m, const struct tile * t, int cfa, int c, in
         }
     }
 
-    /* K = L D L'; two right hand sides: covariance to the target, and ones.
-     * K, L, D: Q14, solutions: Q12 */
-    int32_t L[TAPS][TAPS], U[TAPS], inv[TAPS], a[TAPS], b[TAPS], w[TAPS];
-    for (int j = 0; j < nb; j++)
-    {
-        int x = q[j].dx, y = q[j].dy;
-        int32_t s, sa = target[COV(q[j].d2)] << 12, sb = Q14 << 12;
-        for (int i = 0; i < j; i++)
-        {
-            int dx = x - q[i].dx, dy = y - q[i].dy;
-            s = m->cov[COV(dx * dx + dy * dy)] << 14;
-            for (int k = 0; k < i; k++) s -= U[k] * L[i][k];
-            U[i] = s >> 14;
-        }
-        s = (Q14 + Q14 / 100 * 3) << 14;
-        for (int i = 0; i < j; i++)
-        {
-            int32_t l = (U[i] * inv[i]) >> 13;
-            s -= U[i] * l;
-            sa -= l * a[i]; sb -= l * b[i];
-            L[j][i] = l;
-        }
-        inv[j] = recip(m->recip, MAX(s >> 14, 256));    /* Q13 */
-        a[j] = sa >> 14; b[j] = sb >> 14;
-    }
-    int32_t ta = 0, tb = 0;
-    for (int j = nb - 1; j >= 0; j--)
-    {
-        int32_t sa = a[j] * (inv[j] >> 2), sb = b[j] * (inv[j] >> 2);       /* Q23 */
-        sa *= 8; sb *= 8;                                                   /* Q26 */
-        for (int k = j + 1; k < nb; k++) { sa -= L[k][j] * a[k]; sb -= L[k][j] * b[k]; }
-        ta += a[j] = sa >> 14;
-        tb += b[j] = sb >> 14;
-    }
+    int32_t a[TAPS], b[TAPS], w[TAPS], ta, tb;
+    if (nb == TAPS) solve(m, q, TAPS, target, a, b, &ta, &tb);      /* almost always */
+    else solve_few(m, q, nb, target, a, b, &ta, &tb);
     int32_t lam = ((4096 - ta) * 4096) / tb, sum = 0;                       /* Q12 */
     for (int i = 0; i < nb; i++) sum += w[i] = (a[i] * 2 + ((b[i] * lam) >> 11));   /* Q13 */
     w[0] += 8192 - sum;
@@ -600,8 +635,8 @@ static __attribute__((naked, noinline)) void fir_##stride(const struct filter * 
         "1:\n" \
         "ldrb   r0, [r3], #2\n" \
         "ldrb   r1, [r4], #2\n" \
-        "mov    r2, #64\n" \
-        "smlabb r2, r0, r9, r2\n" \
+        "nop\n" \
+        "smulbb r2, r0, r9\n" \
         "ldrb   r0, [r5], #2\n" \
         "smlabt r2, r1, r9, r2\n" \
         "ldrb   r1, [r6], #2\n" \
@@ -628,7 +663,7 @@ static void fir_##stride(const struct filter * f, int off, int n, uint16_t * out
 { \
     for (int x = 0; x < n; x++) \
     { \
-        int32_t v = 64; \
+        int32_t v = 0; \
         for (int i = 0; i < TAPS; i++) v += f->p[i][off + 2 * x] * (i & 1 ? f->w[i >> 1] >> 16 : (int16_t) f->w[i >> 1]); \
         if ((uint32_t) v >= 1 << 21) v = v < 0 ? 0 : (1 << 21) - 1; \
         out[x * stride] = v >> 7; \
@@ -638,6 +673,64 @@ static void fir_##stride(const struct filter * f, int off, int n, uint16_t * out
 FIR(1)
 FIR(2)
 FIR(4)
+
+/* The same for rows in the cache, aligned to their size. Clamping is hardly ever necessary, so just
+ * find out if it is (returned: all results combined). STEP: of the output, bytes; the row ends
+ * where the address has no bits of MASK any more. 4 pixels at once.
+ * r0, r1: samples, r2: sum, r3-r8: where they are, r9-r11: weights, ip: all sums, lr: output */
+#if defined(__arm__) && !defined(__thumb__)
+#define TAP(reg, next, weight) \
+        "smla" weight ", r2\n" \
+        "ldrb   " reg ", [" next "], #2\n"
+#define PIXEL(STEP) \
+        "smulbb r2, r0, r9\n" \
+        "ldrb   r0, [r5], #2\n" \
+        TAP("r1", "r6", "bt r2, r1, r9") \
+        TAP("r0", "r7", "bb r2, r0, r10") \
+        TAP("r1", "r8", "bt r2, r1, r10") \
+        TAP("r0", "r3", "bb r2, r0, r11") \
+        "smlabt r2, r1, r11, r2\n" \
+        "ldrb   r1, [r4], #2\n" \
+        "orr    ip, ip, r2\n" \
+        "mov    r2, r2, lsr #7\n" \
+        "strh   r2, [lr], #" #STEP "\n"
+#define FIR_LINE(STEP, N) \
+static __attribute__((naked, noinline)) uint32_t line_##STEP##_##N(const struct filter * f, int off, uint16_t * out) \
+{ \
+    asm("push   {r4-r11, lr}\n" \
+        "mov    lr, r2\n" \
+        "mov    ip, #0\n" \
+        "ldm    r0, {r3-r11}\n" \
+        "add    r3, r3, r1\n" \
+        "add    r4, r4, r1\n" \
+        "add    r5, r5, r1\n" \
+        "add    r6, r6, r1\n" \
+        "add    r7, r7, r1\n" \
+        "add    r8, r8, r1\n" \
+        "ldrb   r0, [r3], #2\n" \
+        "ldrb   r1, [r4], #2\n" \
+        "1:\n" \
+        PIXEL(STEP) PIXEL(STEP) PIXEL(STEP) PIXEL(STEP) \
+        "tst    lr, #" #STEP " * " #N " - " #STEP "\n" \
+        "bne    1b\n" \
+        "mov    r0, ip\n" \
+        "pop    {r4-r11, pc}\n"); \
+}
+FIR_LINE(8, 8) FIR_LINE(8, 16) FIR_LINE(8, 32)
+FIR_LINE(4, 8) FIR_LINE(4, 16) FIR_LINE(4, 32)
+FIR_LINE(2, 8) FIR_LINE(2, 16) FIR_LINE(2, 32)
+static void fir_line(const struct filter * f, int phases, int off, int n, uint16_t * out)
+{
+    static uint32_t (* const line[3][3])(const struct filter *, int, uint16_t *) = {
+        {line_2_8, line_2_16, line_2_32}, {line_4_8, line_4_16, line_4_32}, {line_8_8, line_8_16, line_8_32}};
+    if (line[phases >> 1][n >> 4](f, off, out) >> 21) (phases == 4 ? fir_4 : phases == 2 ? fir_2 : fir_1)(f, off, n, out);
+}
+#else
+static void fir_line(const struct filter * f, int phases, int off, int n, uint16_t * out)
+{
+    (phases == 4 ? fir_4 : phases == 2 ? fir_2 : fir_1)(f, off, n, out);
+}
+#endif
 
 void pt_out_init(const struct pt_set * s, struct pt_out * o, int scale)
 {
@@ -752,17 +845,25 @@ static void fir_row(const struct filter * f, int phases, int off, int n, uint16_
     for (int i = 0; i < phases; i++) fir(f + i, off, n, out + i);
 }
 
+static void move_filter(struct filter * to, const struct filter * from, int offset)
+{
+    *to = *from;
+    for (int i = 0; i < TAPS; i++) to->p[i] += offset;
+}
+
 void pt_render_band(const struct pt_set * s, struct pt_out * o, int y, void * memory)
 {
     struct mem * m = memory;
-    const int S = o->scale, P = 2 * S, cfa = s->g.cfa, W = o->w * S;
+    const int planes = o->green || o->yuv, S = o->scale, P = 2 * S, cfa = s->g.cfa, W = o->w * S;
     int gain[PT_MAX_FRAMES];
     y += o->y0;
     for (int k = 0; k < s->n; k++) gain[k] = iroot(s->gain[k] << 12);
 
-    for (int tx = 0; tx < o->w; tx += o->tile_w)
+    for (int tx = 0, w; tx < o->w; tx += w)
     {
-        int x = o->x0 + tx, w = MIN(o->tile_w, o->w - tx), n = w / 2, limit = 0;
+        w = MIN(o->tile_w, o->w - tx);
+        while (w & (w - 1)) w &= w - 1;                         /* 16, 32 or 64 */
+        int x = o->x0 + tx, n = w / 2, limit = 0;
         int d[PT_MAX_FRAMES][2], ref[BLK][COLS];
         struct tile t;
         t.n = 0;
@@ -794,20 +895,36 @@ void pt_render_band(const struct pt_set * s, struct pt_out * o, int y, void * me
             else if (differs(ref, &t, t.n - 1, w, limit)) { t.n--; o->rejected++; }
         }
 
-        /* first all filters, then line by line, which is better for the cache */
+        /* First all filters, then line by line, which is better for the cache.
+         * One sensor pixel further down and to the right, the Bayer pattern has green where
+         * there was green, and blue instead of red. So there the filters are the same, just
+         * moved, and only half of them have to be solved. */
         struct filter * raw = m->f, * green = raw + 16, * rb = green + 16;
-        for (int Y = 0; Y < P; Y++)
-            for (int X = 0; X < P; X++)
+        for (int i = 0; i < P * P; i++)
+        {
+            int Y = i / P, X = i % P, u = out_pos(2 * X, S), v = out_pos(2 * Y, S);
+            int c = (cfa >> (((Y & 1) * 2 + (X & 1)) * 8)) & 0xFF;
+            int from = i - S * P + (X < S ? S : -S), move = X < S ? t.stride - 1 : t.stride + 1;
+            if (o->raw)
             {
-                int u = out_pos(2 * X, S), v = out_pos(2 * Y, S);
-                if (o->raw) plan(m, &t, cfa, (cfa >> (((Y & 1) * 2 + (X & 1)) * 8)) & 0xFF, u, v, m->cov, raw + Y * P + X);
-                if (o->green) plan(m, &t, cfa, 1, u, v, m->sharp, green + Y * P + X);
+                /* the output has its own Bayer pattern, so at 2x that's only true for green */
+                if (Y >= S && (c == 1 || S == 1)) move_filter(raw + i, raw + from, move);
+                else plan(m, &t, cfa, c, u, v, m->cov, raw + i);
             }
-        if (o->green)
-            for (int c = 0; c < 2; c++)
-                for (int Y = 0; Y < S; Y++)
-                    for (int X = 0; X < S; X++)
-                        plan(m, &t, cfa, c * 2, out_pos(4 * X + 1, S), out_pos(4 * Y + 1, S), m->cov, rb + (c * S + Y) * S + X);
+            if (planes)
+            {
+                if (Y >= S) move_filter(green + i, green + from, move);
+                else plan(m, &t, cfa, 1, u, v, m->sharp, green + i);
+            }
+        }
+        if (planes)
+            for (int i = 0; i < S * S; i++)
+            {
+                int Y = i / S, X = i % S;
+                plan(m, &t, cfa, 0, out_pos(4 * X + 1, S), out_pos(4 * Y + 1, S), m->cov, rb + i);
+                if (S == 1) plan(m, &t, cfa, 2, out_pos(1, S), out_pos(1, S), m->cov, rb + 1);
+                else move_filter(rb + 4 + (Y ^ 1) * 2 + (X ^ 1), rb + i, (Y ? -t.stride : t.stride) + (X ? -1 : 1));
+            }
 
         for (int r = 0; r < PT_TILE_H; r += 2)
         {
@@ -822,6 +939,18 @@ void pt_render_band(const struct pt_set * s, struct pt_out * o, int y, void * me
                 for (int c = 0; c < 2; c++)
                     for (int Y = 0; Y < S; Y++)
                         fir_row(rb + (c * S + Y) * S, S, off, n, o->rb[c] + (r / 2 * S + Y) * (W / 2) + tx * S / 2);
+            if (o->yuv)
+            {
+                /* a few lines at a time, so that nothing of this leaves the cache */
+                const int row = PS_COLOR_ROW / 2;       /* pixels */
+                uint16_t * g = (uint16_t *)(((uintptr_t) m->line + PS_COLOR_ROW - 1) & -PS_COLOR_ROW), * c = g + 4 * row;
+                for (int Y = 0; Y < P; Y++)
+                    for (int X = 0; X < P; X++) fir_line(green + Y * P + X, P, off, n, g + Y * row + X);
+                for (int i = 0; i < 2 * S; i++)
+                    for (int X = 0; X < S; X++) fir_line(rb + i * S + X, S, off, n, c + (i % S * 2 + i / S) * row / 2 + X);
+                for (int Y = 0; Y < S; Y++)
+                    ps_color_uyvy(o->color, g + Y * 2 * row, c + Y * row, n * S, o->yuv + ((r * S + Y * 2) * W + tx * S) / 2, W * 2);
+            }
         }
     }
 }

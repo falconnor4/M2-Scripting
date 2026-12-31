@@ -12,6 +12,7 @@ struct ps_color
     uint8_t curve[4096];
     /* for square roots, see ps_color_codes */
     int sub[3], sq[3];
+    int32_t k[10];              /* constants for ps_color_uyvy, right before the table */
     uint8_t tone[2048];
 };
 
@@ -61,5 +62,9 @@ void ps_color_init_codes(struct ps_color * c, int offset, int range /* of levels
 void ps_color_codes(const struct ps_color * c, const uint16_t * g0, const uint16_t * g1,
                     const uint16_t * r, const uint16_t * b, int width,
                     uint8_t * y0, uint8_t * y1, uint8_t * cb, uint8_t * cr);
+/* And the same again, for the camera's encoder: UYVY, U and V signed. Everything is in the cache:
+ * two rows of green, PS_COLOR_ROW bytes apart; red, and blue half as far away; green aligned to 32 bits. n: blocks of 2x2 pixels; dst: two rows, stride bytes apart */
+#define PS_COLOR_ROW 256
+void ps_color_uyvy(const struct ps_color * c, const uint16_t * g, const uint16_t * rb, int n, uint32_t * dst, int stride);
 
 #endif
