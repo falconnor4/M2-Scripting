@@ -107,6 +107,39 @@ static struct pt_map same_brightness(const struct pt_map * a, const struct pt_ma
     return r;
 }
 
+/* A large movement is rare. With a repeating pattern, there's a similar match for each
+ * period, and which one fits best depends on how it falls on the overview pixels. So,
+ * take the one with the least movement that is about as good, and a minimum on its own. */
+static void nearest_match(const struct pt_map * a, const struct pt_map * b, int * sx, int * sy, int m)
+{
+    enum { N = 25 };
+    uint32_t sad[N][N], best = ~0u;
+    int dist = MAX(ABS(*sx), ABS(*sy)), n = m / 2 * 2 + 1;
+    if (dist < 4 || n > N) return;
+    uint32_t sum = 0;
+    for (int j = 0; j < n; j++)
+        for (int i = 0; i < n; i++)
+        {
+            uint32_t s = map_sad(a, b, i * 2 - m / 2 * 2, j * 2 - m / 2 * 2, m, 5, ~0u) >> 4;
+            sad[j][i] = s;
+            sum += s / (n * n);
+            best = MIN(best, s);
+        }
+    if (sum <= best) return;
+    uint32_t limit = best + (sum - best) / 3;
+    int near = *sx * *sx + *sy * *sy, x0 = *sx, y0 = *sy;
+    for (int j = 1; j < n - 1; j++)
+        for (int i = 1; i < n - 1; i++)
+        {
+            uint32_t s = sad[j][i];
+            int x = i * 2 - m / 2 * 2, y = j * 2 - m / 2 * 2, d = x * x + y * y;
+            if (s > limit || d >= near || MAX(ABS(x - x0), ABS(y - y0)) < 4) continue;
+            int lowest = 1;
+            for (int v = -1; v <= 1; v++) for (int u = -1; u <= 1; u++) if (sad[j+v][i+u] < s) lowest = 0;
+            if (lowest) { near = d; *sx = x; *sy = y; }
+        }
+}
+
 static void coarse_align(const struct pt_map * a, const struct pt_map * b, int * sx, int * sy)
 {
     int m = MIN(24, MIN(a->w, a->h) / 5);
@@ -118,6 +151,7 @@ static void coarse_align(const struct pt_map * a, const struct pt_map * b, int *
             uint32_t s = map_sad(a, b, i, j, m, 3, best);
             if (s < best) { best = s; *sx = i; *sy = j; }
         }
+    nearest_match(a, b, sx, sy, m);
     int cx = *sx, cy = *sy;
     best = ~0u;
     for (int j = MAX(cy - 2, -m); j <= MIN(cy + 2, m); j++)
