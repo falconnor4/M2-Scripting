@@ -563,39 +563,55 @@ static __attribute__((noinline)) void solve_few(const struct mem * m, const stru
     solve(m, q, nb, target, a, b, sum_a, sum_b);
 }
 
+/* keeps the list sorted; returns 0 if it's full of closer ones */
+static inline int add_near(struct near * q, int * nb, int d2, int x, int y, int id)
+{
+    int i = *nb;
+    if (i == TAPS) { if (d2 >= q[TAPS-1].d2) return 0; i = TAPS - 1; }
+    else *nb = i + 1;
+    for (; i > 0 && q[i-1].d2 > d2; i--) q[i] = q[i-1];
+    q[i].d2 = d2; q[i].dx = x; q[i].dy = y; q[i].id = id;
+    return 1;
+}
+
 /* Best linear prediction (kriging) from the nearest samples, given how similar
  * pixels are at some distance; like plan_pixel in ps_core.c, but in 32 bits. */
 static void plan(const struct mem * m, const struct tile * t, int cfa, int c, int u, int v, const int16_t * target, struct filter * f)
 {
-    struct near q[TAPS];
-    int nb = 0;
-    int cand = t->n >= 9 ? 1 : t->n >= 4 ? 2 : 4;
+    struct near q[TAPS], all[2 * PT_MAX_FRAMES];
+    int nb = 0, num = 0;
     for (int p = 0; p < 4; p++)
     {
         if (((cfa >> (p * 8)) & 0xFF) != c) continue;
         int px = p & 1, py = p >> 1, uu = u - px * PS_ONE, vv = v - py * PS_ONE;
         for (int k = 0; k < t->n; k++)
         {
+            /* nearest one in this frame */
             int pu = uu + t->sx[k], pv = vv + t->sy[k];
             int i0 = (pu + PS_ONE) >> 9, j0 = (pv + PS_ONE) >> 9;
-            int dx = i0 * 2 * PS_ONE - pu, dy = j0 * 2 * PS_ONE - pv;
-            /* nearest one, then the next in the direction where that is closer */
-            int first = ABS(dx) >= ABS(dy) ? 1 : 2;
-            for (int z = 0; z < cand; z++)
-            {
-                int which = z == 1 ? first : z == 2 ? 3 - first : z;
-                int di = i0, dj = j0, x = dx, y = dy;
-                if (which & 1) { if (dx > 0) { di--; x -= 512; } else { di++; x += 512; } }
-                if (which & 2) { if (dy > 0) { dj--; y -= 512; } else { dj++; y += 512; } }
-                int d2 = x * x + y * y, i = nb;
-                if (nb == TAPS) { if (d2 >= q[TAPS-1].d2) break; i = TAPS - 1; }
-                else nb++;
-                for (; i > 0 && q[i-1].d2 > d2; i--) q[i] = q[i-1];
-                q[i].d2 = d2; q[i].dx = x; q[i].dy = y;
-                q[i].id = k << 8 | (dj * 2 + py + 8) << 4 | (di * 2 + px + 8);
-            }
+            int x = i0 * 2 * PS_ONE - pu, y = j0 * 2 * PS_ONE - pv, d2 = x * x + y * y;
+            int id = k << 8 | (j0 * 2 + py + 8) << 4 | (i0 * 2 + px + 8);
+            struct near * z = &all[num++];
+            z->d2 = d2; z->dx = x; z->dy = y; z->id = id;
+            add_near(q, &nb, d2, x, y, id);
         }
     }
+    /* The next ones are at least 1 pixel away in one direction. Often there's no need to look at them. */
+    int cand = t->n >= 9 ? 1 : t->n >= 4 ? 2 : 4;
+    if (cand > 1 && (nb < TAPS || q[TAPS-1].d2 > PS_ONE * PS_ONE))
+        for (int k = 0; k < num; k++)
+        {
+            /* first in the direction where that is closer */
+            int dx = all[k].dx, dy = all[k].dy, first = ABS(dx) >= ABS(dy) ? 1 : 2;
+            for (int z = 1; z < cand; z++)
+            {
+                int which = z == 1 ? first : z == 2 ? 3 - first : z;
+                int x = dx, y = dy, id = all[k].id;
+                if (which & 1) { if (dx > 0) { id -= 2; x -= 512; } else { id += 2; x += 512; } }
+                if (which & 2) { if (dy > 0) { id -= 2 << 4; y -= 512; } else { id += 2 << 4; y += 512; } }
+                if (!add_near(q, &nb, x * x + y * y, x, y, id)) break;
+            }
+        }
 
     int32_t a[TAPS], b[TAPS], w[TAPS], ta, tb;
     if (nb == TAPS) solve(m, q, TAPS, target, a, b, &ta, &tb);      /* almost always */
@@ -719,18 +735,28 @@ static __attribute__((naked, noinline)) uint32_t line_##STEP##_##N(const struct 
 FIR_LINE(8, 8) FIR_LINE(8, 16) FIR_LINE(8, 32)
 FIR_LINE(4, 8) FIR_LINE(4, 16) FIR_LINE(4, 32)
 FIR_LINE(2, 8) FIR_LINE(2, 16) FIR_LINE(2, 32)
-static void fir_line(const struct filter * f, int phases, int off, int n, uint16_t * out)
+typedef uint32_t (* line_func)(const struct filter *, int, uint16_t *);
+static line_func get_line_func(int phases, int n)
 {
-    static uint32_t (* const line[3][3])(const struct filter *, int, uint16_t *) = {
-        {line_2_8, line_2_16, line_2_32}, {line_4_8, line_4_16, line_4_32}, {line_8_8, line_8_16, line_8_32}};
-    if (line[phases >> 1][n >> 4](f, off, out) >> 21) (phases == 4 ? fir_4 : phases == 2 ? fir_2 : fir_1)(f, off, n, out);
+    static const line_func line[3][3] = {{line_2_8, line_2_16, line_2_32}, {line_4_8, line_4_16, line_4_32}, {line_8_8, line_8_16, line_8_32}};
+    return line[phases >> 1][n >> 4];
 }
 #else
-static void fir_line(const struct filter * f, int phases, int off, int n, uint16_t * out)
-{
-    (phases == 4 ? fir_4 : phases == 2 ? fir_2 : fir_1)(f, off, n, out);
-}
+typedef void * line_func;
+static line_func get_line_func(int phases, int n) { (void) phases; (void) n; return 0; }
 #endif
+
+/* all output columns of one row */
+static void fir_line(line_func func, const struct filter * f, int phases, int off, int n, uint16_t * out)
+{
+#if defined(__arm__) && !defined(__thumb__)
+    uint32_t v = 0;
+    for (int i = 0; i < phases; i++) v |= func(f + i, off, out + i);
+    if (!(v >> 21)) return;
+#endif
+    (void) func;
+    for (int i = 0; i < phases; i++) (phases == 4 ? fir_4 : phases == 2 ? fir_2 : fir_1)(f + i, off, n, out + i);
+}
 
 void pt_out_init(const struct pt_set * s, struct pt_out * o, int scale)
 {
@@ -761,11 +787,11 @@ void pt_out_init(const struct pt_set * s, struct pt_out * o, int scale)
 /* Sums over blocks of 4x4 Bayer cells, at a shift of 0 ... 1 cells (interpolated).
  * Inner cells count fully, wherever the shift is; this keeps errors from fine detail small. */
 #define BLK (PT_TILE_H / 8)
+typedef uint16_t __attribute__((may_alias)) halves;
 #define COLS (PT_TILE_MAX / 8)
 static void block_sums(const uint8_t * p, int stride, int w, int sx, int sy, int sum[BLK][COLS])
 {
     int fx = sx >> 5, fy = sy >> 5;                     /* 1/16 cells */
-    int before[BLK] = {0}, part[BLK] = {0};
 
     /* Two columns of Bayer cells at once: sums of the first cell in each block, and the other three */
     uint32_t first[BLK + 1][COLS * 2 + 2], rest[BLK][COLS * 2 + 2];
@@ -789,18 +815,19 @@ static void block_sums(const uint8_t * p, int stride, int w, int sx, int sy, int
 
     for (int j = 0; j < BLK; j++)
     {
-        const uint16_t * a = (const uint16_t *) first[j] + skip, * b = (const uint16_t *) rest[j] + skip;
-        const uint16_t * n = (const uint16_t *) first[j + 1] + skip;    /* a part of the block below */
-        for (int i = 0; i <= w / 2; i++)
+        /* interpolated between lines: a part of the block below; both halves stay below 65536 */
+        uint32_t line[COLS * 2 + 2];
+        const uint32_t * a = first[j], * b = rest[j], * n = first[j + 1];
+        for (int i = 0; i <= (w / 2 + skip) / 2; i++) line[i] = a[i] * (16 - fy) + n[i] * fy + b[i] * 16;
+
+        const halves * c = (const halves *) line + skip;
+        int before = c[0];
+        for (int i = 0; i < w / 8; i++, c += 4)
         {
-            int c = (a[i] + b[i]) * 16 + (n[i] - a[i]) * fy;
-            if (!(i & 3))
-            {
-                if (i) sum[j][i / 4 - 1] = part[j] + (c - before[j]) * fx;
-                before[j] = c;
-                part[j] = 0;
-            }
-            part[j] += c * 16;
+            int all = before + c[1] + c[2] + c[3];
+            int next = c[4];                            /* between columns, the same */
+            sum[j][i] = all * 16 + (next - before) * fx;
+            before = next;
         }
     }
 }   /* 64 pixels * 256 */
@@ -834,7 +861,7 @@ static int differs(int a[BLK][COLS], const struct tile * t, int k, int w, int li
 }
 
 /* centre of output pixel, see out_pos in ps_core.c */
-static int out_pos(int X2, int scale) { return (X2 + 1) * PS_ONE / (2 * scale) - PS_ONE / 2; }
+static int out_pos(int X2, int scale) { return ((X2 + 1) * PS_ONE >> scale) - PS_ONE / 2; }       /* 1 or 2 */
 
 static void fir_row(const struct filter * f, int phases, int off, int n, uint16_t * out)
 {
@@ -926,6 +953,7 @@ void pt_render_band(const struct pt_set * s, struct pt_out * o, int y, void * me
                 else move_filter(rb + 4 + (Y ^ 1) * 2 + (X ^ 1), rb + i, (Y ? -t.stride : t.stride) + (X ? -1 : 1));
             }
 
+        line_func func_g = get_line_func(P, n), func_rb = get_line_func(S, n);
         for (int r = 0; r < PT_TILE_H; r += 2)
         {
             int off = r * t.stride;
@@ -944,10 +972,8 @@ void pt_render_band(const struct pt_set * s, struct pt_out * o, int y, void * me
                 /* a few lines at a time, so that nothing of this leaves the cache */
                 const int row = PS_COLOR_ROW / 2;       /* pixels */
                 uint16_t * g = (uint16_t *)(((uintptr_t) m->line + PS_COLOR_ROW - 1) & -PS_COLOR_ROW), * c = g + 4 * row;
-                for (int Y = 0; Y < P; Y++)
-                    for (int X = 0; X < P; X++) fir_line(green + Y * P + X, P, off, n, g + Y * row + X);
-                for (int i = 0; i < 2 * S; i++)
-                    for (int X = 0; X < S; X++) fir_line(rb + i * S + X, S, off, n, c + (i % S * 2 + i / S) * row / 2 + X);
+                for (int Y = 0; Y < P; Y++) fir_line(func_g, green + Y * P, P, off, n, g + Y * row);
+                for (int i = 0; i < 2 * S; i++) fir_line(func_rb, rb + i * S, S, off, n, c + (S == 2 ? (i & 1) * 2 + (i >> 1) : i) * row / 2);
                 for (int Y = 0; Y < S; Y++)
                     ps_color_uyvy(o->color, g + Y * 2 * row, c + Y * row, n * S, o->yuv + ((r * S + Y * 2) * W + tx * S) / 2, W * 2);
             }

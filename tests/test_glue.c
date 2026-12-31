@@ -81,7 +81,9 @@ static void vsync(void)
     if (abort_after_frames && frames_seen >= abort_after_frames) CHECK(pixshift_keypress(MODULE_KEY_MENU) == 0);
 }
 static void photo_step(void);
-void msleep(int ms) { while (ms > 0) { clock_ms += 10; ms -= 10; photo_step(); if (clock_ms % 50 == 0 && !photo_dir) vsync(); } }
+/* the task that reads ahead: at once, or only when somebody waits for it */
+static void (*late_task)(void); static int late;
+void msleep(int ms) { if (late_task) { void (*f)(void) = late_task; late_task = 0; f(); } while (ms > 0) { clock_ms += 10; ms -= 10; photo_step(); if (clock_ms % 50 == 0 && !photo_dir) vsync(); } }
 int get_ms_clock(void) { return clock_ms; }
 void SW1(int v, int wait) { sw1_state = v; msleep(wait); }
 int raw_lv_settings_still_valid(void) { return !(mode_change_at && frames_seen >= mode_change_at); }
@@ -106,7 +108,7 @@ static struct memSuite * suite(int n)
     }
     return s;
 }
-static void free_suite(struct memSuite * s) { while (s->first) { struct memChunk * c = s->first; s->first = c->next; free(c->p); free(c); } free(s); allocs--; }
+static void free_suite(struct memSuite * s) { CHECK(!late_task); /* or it would be read into */ while (s->first) { struct memChunk * c = s->first; s->first = c->next; free(c->p); free(c); } free(s); allocs--; }
 struct memSuite * srm_malloc_suite(int n) { (void) n; CHECK(!menu_video); return suite(slots_srm); }
 static int must_be_saved(void);
 struct memSuite * shoot_malloc_suite(size_t n) { (void) n; CHECK(must_be_saved()); return suite(slots_shoot); }
@@ -263,7 +265,7 @@ int is_continuous_drive(void) { return drive_mode == DRIVE_CONTINUOUS; }
 int gui_menu_shown(void) { return menu_open; }
 void lens_set_drivemode(int m) { (void) m; CHECK(!"setting changed"); }
 char * get_file_prefix(void) { return "IMG_"; }
-void task_create(const char * n, int p, int st, void * f, void * a) { (void) n; (void) p; (void) st; (void) a; tasks++; ((void (*)(void)) f)(); }
+void task_create(const char * n, int p, int st, void * f, void * a) { (void) n; (void) p; (void) st; (void) a; if (!strcmp(n, "pixshift_read")) { CHECK(!late_task); if (late) { late_task = (void (*)(void)) f; return; } } else tasks++; ((void (*)(void)) f)(); CHECK(!late_task); }
 static void job_state(uint32_t v) { lens_info.job_state = v; prop_PROP_LAST_JOB_STATE(0, 0, &v, 4); }
 static void shoot(void) { CHECK(!ps_burst_fusing); if (lens_info.job_state == 3) job_state(2); shots++; busy_until = MAX(busy_until, clock_ms) + 400; job_state(3); }
 /* files arrive some time after the shot */
@@ -353,7 +355,7 @@ static void photo_tests(const char * dir)
     slots_shoot = 3; ps_burst_fuse_now(); CHECK(SAME(3)); tidy("three buffers");
 
     /* hardware decoder: same result; if it doesn't work, we do without it, and only try once */
-    slots_shoot = 8; hw = HW_GOOD; ps_burst_fuse_now(); CHECK(SAME(4) && hw_calls >= 6 && ps_burst_hw); tidy("Canon decoder");
+    slots_shoot = 8; hw = HW_GOOD; late = 1; ps_burst_fuse_now(); late = 0; CHECK(SAME(4) && hw_calls >= 6 && ps_burst_hw); tidy("Canon decoder");
     hw = HW_WRONG; hw_calls = 1; ps_burst_fuse_now(); CHECK(SAME(5) && hw_calls == 2 && !ps_burst_hw); tidy("wrong pixels");
     hw = HW_LAZY; ps_burst_hw = 1; ps_burst_fuse_now(); CHECK(SAME(6) && hw_calls == 3 && !ps_burst_hw); tidy("doesn't do anything");
     hw = HW_FAILS; ps_burst_hw = 1; ps_burst_fuse_now(); CHECK(SAME(7) && hw_calls == 4 && !ps_burst_hw); tidy("timeout");
@@ -418,6 +420,7 @@ static void photo_tests(const char * dir)
     shoot(); user_waits(30000);
     CHECK(!OUT(1, "JPG") && ps_burst_waiting() == 1);
     int before = photos();
+    late = 1; cancel_at = 10; ps_burst_fuse_now(); CHECK(!cancel_at && !late_task && !OUT(1, "JPG")); late = 0;
     cancel_at = 30; ps_burst_fuse_now(); CHECK(!cancel_at && !OUT(1, "JPG") && ps_burst_waiting() == 0 && photos() == before); tidy("cancelled");
     ps_burst_fuse_now(); CHECK(OUT(1, "JPG") && !OUT(1, "DNG") && photos() == before); tidy("last burst on card");
 
@@ -427,7 +430,7 @@ static void photo_tests(const char * dir)
     slots_srm = 1; menu_video = 0; ps_burst_fuse_now(); CHECK(OUT(2, "JPG")); tidy("other kind of memory"); slots_shoot = 8;
     char n[60]; snprintf(n, sizeof(n), "B:/DCIM/100CANON/IMG_%04d.CR2", DCIM_WRAP(card.file_number - 1));
     struct mock_file * f = find(n);
-    f->size /= 2; ps_burst_fuse_now(); CHECK(OUT(3, "JPG") && ps_burst_hw); tidy("damaged photo in the middle");
+    f->size /= 2; late = 1; ps_burst_fuse_now(); late = 0; CHECK(OUT(3, "JPG") && ps_burst_hw); tidy("damaged photo in the middle");
     shoot(); while (saved < shots) msleep(50);
     clear_card(); ps_burst_fuse_now(); tidy("nothing to do");
     shots = saved = 0; pic_quality = 0x3010000; ps_burst_mode = 1, ps_burst_later = 0; shoot(); user_waits(20000);

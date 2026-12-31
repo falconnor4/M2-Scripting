@@ -345,26 +345,74 @@ static int decode_hw(const struct ps_cr2 * c, uint8_t * src, uint8_t * frame, ui
     return ok;
 }
 
+/* compressed data of one photo -> dst; returns 0 if interrupted, too */
+static int read_photo(int num, const struct ps_cr2 * c, uint8_t * dst, int (*go_on)(int percent))
+{
+    char name[100];
+    cr2_name(name, sizeof(name), num, "CR2");
+    FILE * f = FIO_OpenFile(name, O_RDONLY | O_SYNC);
+    if (!f) return 0;
+    FIO_SeekSkipFile(f, c->offset, SEEK_SET);
+    int size = c->size, pos = 0;
+    while (pos < size)
+    {
+        int n = MIN(size - pos, 4 * 1024 * 1024);
+        if (!go_on(50 * (pos / 1024) / (size / 1024 + 1)) || FIO_ReadFile(f, dst + pos, n) != n) break;
+        pos += n;
+    }
+    FIO_CloseFile(f);
+    return pos == size;
+}
+
+/* Once a photo is decoded, its compressed data is not needed any more. So the next one is
+ * read into the same memory, while the CPU is busy with this one. */
+static struct
+{
+    volatile int state;                 /* 0 = nothing, 1 = reading, 2 = done */
+    volatile int cancel;
+    int num, ok;
+    const struct ps_cr2 * c;
+    uint8_t * dst;
+} ahead;
+
+static int ahead_go_on(int percent) { (void) percent; return !ahead.cancel; }
+
+static void read_task()
+{
+    ahead.ok = read_photo(ahead.num, ahead.c, ahead.dst, ahead_go_on);
+    ahead.state = 2;
+}
+
+static void ahead_start(int num, const struct ps_cr2 * c, uint8_t * dst)
+{
+    ahead.num = num; ahead.c = c; ahead.dst = dst;
+    ahead.ok = ahead.cancel = 0;
+    ahead.state = 1;
+    task_create("pixshift_read", 0x1d, 0x4000, read_task, (void *) 0);
+}
+
+/* The memory must not be used for anything else before this returns */
+static int ahead_finish(int cancel)
+{
+    if (!ahead.state) return 0;
+    if (cancel) ahead.cancel = 1;
+    while (ahead.state == 1)
+    {
+        msleep(10);
+        if (!ahead.cancel && !decode_progress(25)) ahead.cancel = 1;
+    }
+    ahead.state = 0;
+    return ahead.ok && !ahead.cancel;
+}
+
 /* src: room for compressed data, or 0; frame: 14 bits per pixel, uncached */
 static int decode(int num, const struct ps_cr2 * c, uint8_t * src, uint8_t * frame, uint8_t * mem /* PS_CR2_WORK + STAGING */, const void * evict_mem)
 {
     char name[100];
     int ok = 0;
-    cr2_name(name, sizeof(name), num, "CR2");
-    B.f = FIO_OpenFile(name, O_RDONLY | O_SYNC);
-    if (!B.f) return 0;
-    FIO_SeekSkipFile(B.f, c->offset, SEEK_SET);
     if (src)
     {
-        int size = c->size, pos = 0;
-        while (pos < size)
-        {
-            int n = MIN(size - pos, 4 * 1024 * 1024);
-            if (!decode_progress(50 * (pos / 1024) / (size / 1024 + 1)) || FIO_ReadFile(B.f, src + pos, n) != n) break;
-            pos += n;
-        }
-        FIO_CloseFile(B.f);
-        if (pos < size) return 0;
+        if (!(ahead.state ? ahead_finish(ahead.num != num) : read_photo(num, c, src, decode_progress))) return 0;
         int hw = hw_allowed();
         if (hw && decode_hw(c, src, frame, mem, evict_mem)) { hw_reads++; return 1; }
         struct ps_cr2_in in = { read_nothing, 0, CACHEABLE(src), c->size };
@@ -373,6 +421,10 @@ static int decode(int num, const struct ps_cr2 * c, uint8_t * src, uint8_t * fra
         if (hw && ok) ps_burst_hw = 0;      /* so it wasn't the file: don't try again */
         return ok;
     }
+    cr2_name(name, sizeof(name), num, "CR2");
+    B.f = FIO_OpenFile(name, O_RDONLY | O_SYNC);
+    if (!B.f) return 0;
+    FIO_SeekSkipFile(B.f, c->offset, SEEK_SET);
     B.buf_pos = B.buf_len = 0;
     struct ps_cr2_in in = { read_some, 0, mem + PS_CR2_WORK, STAGING };
     ok = ps_cr2_decode(c, &in, CACHEABLE(frame), mem, decode_progress);
@@ -777,6 +829,7 @@ static const char * fuse(const struct job * job)
         int ok = decode(num[k], &B.cr2[k], packed_mem, first, work2, work);
         LOG("photo %d: %s, %s, %d ms", num[k], ok ? "ok" : "FAILED", hw_reads > hw0 ? "hardware" : "software", get_ms_clock() - t);
         if (stop()) { msg = ""; goto end; }
+        if (packed_mem && !use_spill && k + 1 < s->n) ahead_start(num[k + 1], &B.cr2[k + 1], packed_mem);
         if (ok)
         {
             int16_t * line = (int16_t *)(work2 + PS_CR2_WORK + STAGING);
@@ -867,6 +920,7 @@ static const char * fuse(const struct job * job)
     }
 
 end:
+    ahead_finish(1);
     if (B.spill)
     {
         FIO_CloseFile(B.spill);

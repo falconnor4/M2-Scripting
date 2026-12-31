@@ -61,7 +61,7 @@ found by itself.
 Bursts not yet fused are forgotten when the camera is switched off, but *Combine
 last burst* finds the last one on the card.
 
-**Speed.** Fusing 6 photos should take roughly 25 seconds for 18 MP and 45 seconds
+**Speed.** Fusing 6 photos should take roughly 20 seconds for 18 MP and 40 seconds
 for 72 MP, after they are saved.
 These are estimates from counted instructions, not measured on a camera; the
 message at the end shows the real times, with a + where Canon's hardware was used.
