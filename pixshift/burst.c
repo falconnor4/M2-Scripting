@@ -33,6 +33,7 @@
 #define MAX_PIECES    32
 #define CHECK_ROWS    16
 #define HW_TRYING     "ML/SETTINGS/PSHIFT.HW"
+#define PROVEN        3                 /* results to be looked at before originals are deleted */
 #define MAX_TRIES     3                 /* if something else keeps interrupting us */
 #define LOG_NAME      "ML/SETTINGS/PSHIFT.LOG"
 #define ALIGN(x, n)   (((x) + (n) - 1) & ~((n) - 1))
@@ -54,7 +55,8 @@ static int files_since(int before) { return MOD(last_file() - before, 9999); }
 
 /* What happened during the last fusions, for finding problems. The file is written
  * after each step, so that it's also there when the camera had to be restarted. */
-static char log_text[4096];
+static char log_text[8192];
+#define LOG_LINE 180
 static int log_len = 0;
 
 static void log_save()
@@ -74,8 +76,8 @@ static void log_save()
 #define LOG(fmt, ...) do { LOG_LATER(fmt, ## __VA_ARGS__); log_save(); } while (0)
 /* without touching the card, which may be in use */
 #define LOG_LATER(fmt, ...) do { \
-        if (log_len < (int) sizeof(log_text) - 100) \
-            log_len += snprintf(log_text + log_len, 100, "%d.%03d " fmt "\n", get_ms_clock() / 1000, get_ms_clock() % 1000, ## __VA_ARGS__); \
+        if (log_len < (int) sizeof(log_text) - LOG_LINE) \
+            log_len += snprintf(log_text + log_len, LOG_LINE, "%d.%03d " fmt "\n", get_ms_clock() / 1000, get_ms_clock() % 1000, ## __VA_ARGS__); \
         log_len = MIN(log_len, (int) sizeof(log_text) - 1); \
     } while (0)
 
@@ -307,17 +309,25 @@ static int read_nothing(void * ctx, uint8_t * buf, int size)
 }
 
 /* If the camera ever hangs in there, it must not happen again: this file is still there after a restart */
-static int hw_tried = 0, hw_reads;
+static int hw_tried = 0, enc_tried = 0, hw_reads;
+
+static int hw_try()
+{
+    FILE * f = FIO_CreateFile(HW_TRYING);
+    if (!f) return 0;
+    FIO_CloseFile(f);
+    return 1;
+}
 
 static int hw_allowed()
 {
     if (!ps_burst_hw || !ps_hw_ready()) return 0;
-    if (hw_tried) return 1;
+    if (hw_tried || enc_tried) return 1;
     if (is_file(HW_TRYING))
     {
         FIO_RemoveFile(HW_TRYING);
         ps_burst_hw = 0;
-        NotifyBox(5000, "Pixel shift: Canon decoder caused\na problem, not used any more");
+        NotifyBox(5000, "Pixel shift: Canon hardware caused\na problem, not used any more");
         return 0;
     }
     return 1;
@@ -325,12 +335,7 @@ static int hw_allowed()
 
 static int decode_hw(const struct ps_cr2 * c, uint8_t * src, uint8_t * frame, uint8_t * mem, const void * evict_mem)
 {
-    if (!hw_tried)
-    {
-        FILE * f = FIO_CreateFile(HW_TRYING);
-        if (!f) return 0;
-        FIO_CloseFile(f);
-    }
+    if (!hw_tried && !hw_try()) return 0;
     /* the last pixels must change */
     volatile uint32_t * end = (volatile uint32_t *)(frame + c->width / 8 * 14 * c->height) - 1;
     *end = 0x5A5AA5A5;
@@ -586,10 +591,12 @@ static int hj_lines(int band) { return MIN(BAND_LINES, hj.H - band * BAND_LINES)
 static int hj_next(struct ps_output * o, int n)
 {
     int size = 0, start, end;
+    if (!n && !enc_tried && !hw_try()) return 0;
     if (hj.running) TIMED(encoder, size = ps_hw_jpeg_finish());
     int had = hj.running;
     hj.running = 0;
     if (had && !size) return 0;
+    if (had && !enc_tried) { enc_tried = 1; FIO_RemoveFile(HW_TRYING); }
     if (hj_lines(n) > 0)
     {
         if (!ps_hw_jpeg_start(hj.yuv[n & 1], hj.W, hj_lines(n), hj.out[n & 1])) return 0;
@@ -727,6 +734,7 @@ static const char * render(int num, uint8_t * work, uint8_t * work2, int W, int 
 end:
     if (hj.running) ps_hw_jpeg_finish();
     hj.running = 0;
+    if (hj.on && !enc_tried && is_file(HW_TRYING)) FIO_RemoveFile(HW_TRYING);   /* it didn't hang */
     ps_out_close(&dng, !msg);
     ps_out_close(&jpg, !msg);
     return msg;
@@ -749,6 +757,7 @@ static const char * fuse(const struct job * job)
     memset(&B, 0, sizeof(B));
     hw_reads = 0;
     memset(&T, 0, sizeof(T));
+    hw_allowed();                       /* did it hang the last time? */
     B.buf = fio_malloc(WRITE_SIZE);
     if (!B.buf) return "Not enough memory";
 
@@ -913,8 +922,11 @@ static const char * fuse(const struct job * job)
 
     if (!msg)
     {
-        /* one press, one photo; but only when it is safely on the card */
-        if (job->ours && !ps_save_all)
+        /* one press, one photo; but only when it is safely on the card. The first few times,
+         * somebody has to look at the result before anything is deleted. */
+        int keep = !ps_save_all && ps_proven < PROVEN;
+        if (keep) ps_proven++;
+        if (job->ours && !ps_save_all && !keep)
             for (int i = 0; i < job->count; i++)
             {
                 char name[100];
@@ -924,9 +936,10 @@ static const char * fuse(const struct job * job)
                 if (is_file(name)) FIO_RemoveFile(name);
             }
         /* +: with the camera's hardware */
-        NotifyBox(10000, "PSH_%04d: %dx%d, %d MP\n%d of %d photos, from %s%04d\nread%s %ds, combine%s %ds",
+        NotifyBox(10000, "PSH_%04d: %dx%d, %d MP\n%d of %d photos, from %s%04d\nread%s %ds, combine%s %ds%s",
             out_num, W, H, W / 100 * H / 10000, used, s->n, get_file_prefix(), num[0],
-            hw_reads == s->n ? "+" : "", (t1 - t0) / 1000, hj.on ? "+" : "", (t2 - t1) / 1000);
+            hw_reads == s->n ? "+" : "", (t1 - t0) / 1000, hj.on ? "+" : "", (t2 - t1) / 1000,
+            keep && job->ours ? "\nFirst photos: originals are kept" : "");
     }
 
 end:
@@ -982,10 +995,10 @@ static void fuse_task()
     }
 
     static char stopped[100];
-    /* LiveView uses the same hardware as the JPEG encoder, and takes time, too */
+    /* LiveView uses the same hardware, and takes a lot of memory bandwidth, too */
     if (log_len > (int) sizeof(log_text) / 2) log_len = 0;
     LOG("start: %d jobs, lv %d, hw decode %d, encode %d, enabled %d", num_jobs, lv, ps_hw_ready(), ps_hw_jpeg_ready(), ps_burst_hw);
-    int pause = num_jobs && lv && ps_out_format != 0 && ps_burst_hw && ps_hw_jpeg_ready();
+    int pause = num_jobs && lv;
     if (pause)
     {
         PauseLiveView();

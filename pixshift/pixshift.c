@@ -38,6 +38,7 @@ static CONFIG_INT("pixshift.timeout", cfg_timeout, 120);
 static CONFIG_INT("pixshift.delay", cfg_delay, 2);
 static CONFIG_INT("pixshift.sources", cfg_sources, 0);
 CONFIG_INT("pixshift.format", ps_out_format, 1);
+CONFIG_INT("pixshift.proven", ps_proven, 0);
 CONFIG_INT("pixshift.sharpen", ps_out_sharpen, 5);
 CONFIG_INT("pixshift.burst", ps_burst_mode, 0);
 CONFIG_INT("pixshift.burst.later", ps_burst_later, 0);
@@ -189,9 +190,25 @@ static struct
     struct ps_jpeg jpeg;
 } P;
 
+/* as if a button was pressed; that's a message to another processor, so not too many of them */
+static void stay_awake()
+{
+    static int last_ms = 0;
+    int now = get_ms_clock();
+    if (now - last_ms < 1000 && now >= last_ms) return;
+    last_ms = now;
+    powersave_prolong();
+}
+
 void ps_progress(const char * what, int percent)
 {
-    powersave_prolong();                /* rendering may take minutes */
+    static int last_ms = 0;
+    static const char * last_what = 0;
+    int now = get_ms_clock();
+    if (what == last_what && now - last_ms < 1000 && now >= last_ms) return;
+    last_ms = now;
+    last_what = what;
+    stay_awake();                       /* rendering may take minutes */
     if (gui_menu_shown()) return;
     bmp_printf(FONT_MED, 0, 60, "Pixel shift: %s %d%%  (MENU: cancel)      ", what, percent);
 }
@@ -262,7 +279,7 @@ static const char * collect(uint16_t * cells_mem)
                 SW1(1, 500);
             }
         }
-        powersave_prolong();
+        stay_awake();
         bmp_printf(FONT_MED, 0, 60, "Pixel shift: %d/%d frames (%d tried, %d unusable)  ",
             P.n, P.target, P.tried, unusable);
     }
@@ -938,4 +955,5 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(ps_burst_size)
     MODULE_CONFIG(ps_save_all)
     MODULE_CONFIG(ps_burst_hw)
+    MODULE_CONFIG(ps_proven)
 MODULE_CONFIGS_END()

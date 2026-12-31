@@ -53,7 +53,8 @@ photos, with a card that holds nothing else you need.
 | Tripod mode | See below |
 
 **One press gives one photo.** The shots of a burst (CR2, and JPG if there are
-any) are deleted once the result is safely written. With *Save as* on JPEG,
+any) are deleted once the result is safely written. The first three times they are kept,
+so that you can look at the results before anything is deleted. With *Save as* on JPEG,
 that means no raw file is left: choose RAW or both if you want one. The shots stay
 if fusing fails or is cancelled, and *Combine last burst* never deletes photos it
 found by itself.
@@ -64,11 +65,14 @@ last burst* finds the last one on the card.
 **Speed.** Fusing 6 photos should take roughly 20 seconds for 18 MP and 40 seconds
 for 72 MP, after they are saved.
 These are estimates from counted instructions, not measured on a camera; the
-message at the end shows the real times, with a + where Canon's hardware was used.
+message at the end shows the real times, with a + where Canon's hardware was used, and
+`ML/SETTINGS/PSHIFT.LOG` how long each step took.
 
 **If it doesn't work**, `ML/SETTINGS/PSHIFT.LOG` on the card says what happened. After
 three interruptions by something other than you, it gives up and keeps the photos. If
-the camera doesn't finish saving a burst, the module leaves it alone and says so.
+the camera doesn't finish saving a burst, the module leaves it alone and says so. If the
+camera hangs while using Canon's hardware for the first time, the module does without
+it after the restart.
 
 Not used in movie mode, bulb, Handheld Night Scene, HDR Backlight Control, with
 exposures longer than 1 second, or together with ML's intervalometer or HDR
@@ -78,7 +82,9 @@ bracketing. The module doesn't change any camera settings.
 
 1. Each CR2 is decompressed (by the camera's lossless JPEG hardware) and compared to the first one in 20 windows. A smooth
    function fitted through these shifts covers movement, rotation, perspective
-   and lens distortion.
+   and lens distortion. If there's something to see in a few windows only (blank sky),
+   shift, rotation and scale are used instead. Windows that contradict the others are
+   left out.
 2. The sharpest photo becomes the reference; blurred ones are left out.
 3. The picture is fused in small tiles, 16 lines high. Within a tile, photos
    differ by a plain shift, so a few integer filters are enough.

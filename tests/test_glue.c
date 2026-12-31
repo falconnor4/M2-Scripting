@@ -84,7 +84,8 @@ static void photo_step(void);
 /* the task that reads ahead: at once, or only when somebody waits for it */
 static void (*late_task)(void); static int late;
 void msleep(int ms) { if (late_task) { void (*f)(void) = late_task; late_task = 0; f(); } while (ms > 0) { clock_ms += 10; ms -= 10; photo_step(); if (clock_ms % 50 == 0 && !photo_dir) vsync(); } }
-int get_ms_clock(void) { return clock_ms; }
+/* combining takes time */
+int get_ms_clock(void) { if (ps_running && !raw_users) clock_ms += 120; return clock_ms; }
 void SW1(int v, int wait) { sw1_state = v; msleep(wait); }
 int raw_lv_settings_still_valid(void) { return !(mode_change_at && frames_seen >= mode_change_at); }
 void raw_lv_redirect_edmac(void * p) { edmac_ptr = p; edmac_half = 0; }
@@ -172,7 +173,9 @@ int save_dng(char * n, struct raw_info * r)
 }
 static void burst_shown(const char *);
 void beep(void) {}
-void powersave_prolong(void) {}
+/* a message to another processor: not too many */
+static int prolonged, prolonged_ms = -10000;
+void powersave_prolong(void) { CHECK(clock_ms - prolonged_ms >= 900 || ++prolonged < 6); if (clock_ms - prolonged_ms >= 900) prolonged = 0; prolonged_ms = clock_ms; }
 int is_manual_focus(void) { return 1; }
 void bmp_printf(int f, int x, int y, const char * fmt, ...)
 {
@@ -355,7 +358,10 @@ static void photo_tests(const char * dir)
     slots_shoot = 3; ps_burst_fuse_now(); CHECK(SAME(3)); tidy("three buffers");
 
     /* hardware decoder: same result; if it doesn't work, we do without it, and only try once */
-    slots_shoot = 8; hw = HW_GOOD; late = 1; ps_burst_fuse_now(); late = 0; CHECK(SAME(4) && hw_calls >= 6 && ps_burst_hw); tidy("Canon decoder");
+    slots_shoot = 8; hw = HW_GOOD; FIO_CloseFile(FIO_CreateFile("ML/SETTINGS/PSHIFT.HW")); hw_calls = 0;
+    ps_burst_fuse_now(); CHECK(SAME(4) && !hw_calls && !ps_burst_hw && !is_file("ML/SETTINGS/PSHIFT.HW")); tidy("it hung the last time: not again");
+    FIO_RemoveFile("B:/DCIM/100CANON/PSH_0004.DNG"); FIO_RemoveFile("B:/DCIM/100CANON/PSH_0004.JPG"); ps_burst_hw = 1;
+    late = 1; ps_burst_fuse_now(); late = 0; CHECK(SAME(4) && hw_calls >= 6 && ps_burst_hw); tidy("Canon decoder");
     hw = HW_WRONG; hw_calls = 1; ps_burst_fuse_now(); CHECK(SAME(5) && hw_calls == 2 && !ps_burst_hw); tidy("wrong pixels");
     hw = HW_LAZY; ps_burst_hw = 1; ps_burst_fuse_now(); CHECK(SAME(6) && hw_calls == 3 && !ps_burst_hw); tidy("doesn't do anything");
     hw = HW_FAILS; ps_burst_hw = 1; ps_burst_fuse_now(); CHECK(SAME(7) && hw_calls == 4 && !ps_burst_hw); tidy("timeout");
@@ -369,6 +375,10 @@ static void photo_tests(const char * dir)
     FIO_RemoveFile("B:/DCIM/100CANON/PSH_0009.JPG"); FIO_RemoveFile("B:/DCIM/100CANON/PSH_0009.DNG");
     jhw_fail_at = jhw_calls + 5; ps_burst_fuse_now(); CHECK(same("B:/DCIM/100CANON/PSH_0001.JPG", "B:/DCIM/100CANON/PSH_0009.JPG") && !ps_burst_hw && lv); tidy("Canon encoder fails in the middle");
     ps_burst_hw = 1; cancel_at = 50; ps_burst_fuse_now(); CHECK(!cancel_at && lv && !jhw_running && !is_file("B:/DCIM/100CANON/PSH_0010.JPG")); tidy("cancelled while encoding"); chunk_size = 2200000;
+
+    /* nothing is deleted the first few times */
+    clear_card(); shots = saved = 0; ps_burst_size = 0; ps_burst_frames = 3; ps_out_format = 1; ps_proven = 2;
+    shoot(); user_waits(30000); CHECK(OUT(1, "JPG") && photos() == 3 && ps_proven == 3 && strstr(last_msg, "originals are kept")); tidy("first photos");
 
     /* only one photo in the end; new photo while fusing the last one */
     clear_card(); shots = saved = 0; ps_burst_size = 0; ps_burst_frames = 3; ps_out_format = 0;
