@@ -43,6 +43,17 @@ struct pt_set
     int offset;                         /* of codes, see pt_encode */
 };
 
+/* What happened in the last pt_align, for finding problems. Windows: where in this frame
+ * (relative to the reference), first and last measurement (1/256 px) */
+struct pt_debug
+{
+    int sx, sy;                     /* rough movement, px */
+    int found;                      /* windows with a first measurement */
+    int reason;                     /* 0 = ok, 1 = these don't fit together, 2 = nor the better ones, 3 = doesn't settle, 4 = not accurate enough */
+    int passes, left, err;
+    struct { int x, y, ok0, d0[2], ok, d[2], err; } w[PT_GRID_X * PT_GRID_Y];
+};
+extern struct pt_debug pt_debug;
 int  pt_map_size(const struct ps_geom * g);                 /* bytes */
 void pt_make_map(const struct ps_geom * g, const void * frame, int black, struct pt_map * m, int16_t * line_buf /* 2 * width */);
 

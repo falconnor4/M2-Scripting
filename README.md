@@ -12,8 +12,10 @@ work: each photo samples the scene at slightly different points.
 **Status: experimental, never completed on a camera yet.** The first two versions
 tried on one locked it up while the burst was being taken or saved; the battery had to
 be removed and shots were lost. They held the shutter button by software and changed
-drive mode and the AF button during the first photo. This version does neither, but
-that this was the cause is not confirmed. The image processing is tested on a computer
+drive mode and the AF button during the first photo. The next one did neither: it took
+and saved all shots without a problem, but could not align them, and got so little memory
+that Canon's decoder wasn't used. While this is being solved, details go to
+`ML/SETTINGS/PSHIFT.LOG` and `PSHIFT.DBG` (this one has small grey versions of the photos). The image processing is tested on a computer
 and under ARM emulation, the rest against a simulated camera. Try it on unimportant
 photos, with a card that holds nothing else you need.
 
@@ -27,7 +29,7 @@ photos, with a card that holds nothing else you need.
    - **Faster:** set Canon's drive mode to continuous, and hold the button for about 6
      shots. All shots of the burst are used, up to 16.
    - Or take a single photo and hold still. The module takes the others one by one, and
-     waits for each to be saved, so this takes several seconds. Manual focus helps, as
+     waits for each to be saved, so this takes about 4 seconds per shot. Hands move a lot in that time. Manual focus helps, as
      the camera may focus again for each one.
 5. The top of the screen shows how many shots are still being saved. Two seconds
    after the last one it starts fusing. The result is `PSH_0001.JPG` (and/or `.DNG`), next to your

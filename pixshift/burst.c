@@ -36,6 +36,7 @@
 #define PROVEN        3                 /* results to be looked at before originals are deleted */
 #define MAX_TRIES     3                 /* if something else keeps interrupting us */
 #define LOG_NAME      "ML/SETTINGS/PSHIFT.LOG"
+#define DBG_NAME      "ML/SETTINGS/PSHIFT.DBG"
 #define ALIGN(x, n)   (((x) + (n) - 1) & ~((n) - 1))
 
 volatile int ps_burst_fusing = 0;
@@ -295,8 +296,20 @@ static int read_some(void * ctx, uint8_t * dst, int size)
     return size;
 }
 
+/* LiveView uses the same hardware, and takes a lot of CPU time and memory bandwidth, too.
+ * It's off while a photo is shown after taking it, but comes back later. */
+static int lv_was_paused = 0;
+static void no_liveview()
+{
+    if (!lv) return;
+    PauseLiveView();
+    lv_was_paused = 1;
+    LOG("LiveView paused: lv %d, busy %d", lv, busy());
+}
+
 static int decode_progress(int percent)
 {
+    no_liveview();
     ps_progress("reading", (B.frame * 100 + percent) / B.frames);
     return !stop();
 }
@@ -677,6 +690,7 @@ static const char * render(int num, uint8_t * work, uint8_t * work2, int W, int 
     {
         msg = "";
         if (stop()) goto end;
+        no_liveview();
         ps_progress("combining", y * 100 / B.out.h);
 
         if (y >= loaded)
@@ -740,6 +754,59 @@ end:
     return msg;
 }
 
+/* How fast are CPU and memory? For the log. mem: uncached, contents are lost */
+static void measure_speed(uint8_t * mem, int size, const void * evict_mem)
+{
+    const int N = MIN(size, 4 * 1024 * 1024) / 128 * 32;
+    int t[5];
+    volatile uint32_t result;
+    uint32_t x = 1;
+    t[0] = get_ms_clock();
+    for (int i = 0; i < 4 * 1024 * 1024; i++) { x = x * 5 + i; __asm__ __volatile__("" : "+r"(x)); }
+    t[1] = get_ms_clock();
+    for (uint32_t * p = CACHEABLE(mem), * end = p + N; p < end; p += 8) x += p[0] + p[1] + p[2] + p[3] + p[4] + p[5] + p[6] + p[7];
+    t[2] = get_ms_clock();
+    for (volatile uint32_t * p = (uint32_t *) mem, * end = p + N / 4; p < end; p++) x += *p;
+    t[3] = get_ms_clock();
+    for (volatile uint32_t * p = CACHEABLE(mem), * end = p + N; p < end; p++) *p = x;
+    t[4] = get_ms_clock();
+    ps_evict_cache(evict_mem);
+    result = x; (void) result;
+    LOG("speed, ms: cpu %d, read 4M cached %d, 1M uncached %d, write 4M %d", t[1] - t[0], t[2] - t[1], t[3] - t[2], t[4] - t[3]);
+}
+
+/* While this is new: what the alignment has seen (overview pictures of 330x220 and small parts,
+ * 450 KB per photo), to find out what went wrong. */
+static FILE * debug_file = 0;
+
+static void debug_end()
+{
+    if (debug_file) FIO_CloseFile(debug_file);
+    debug_file = 0;
+}
+
+static void debug_dump(int k, const struct pt_map * map, const uint16_t * cells)
+{
+    enum { CELLS = PT_ALIGN_MEM / 2, HEAD = 2048 };
+    if (ps_proven >= PROVEN) return;
+    if (k == 0) debug_file = FIO_CreateFile(DBG_NAME);
+    if (!debug_file) return;
+    int map_size = map->w * map->h * 2, n = HEAD + map_size;
+    uint8_t * buf = fio_malloc(n + CELLS);
+    if (buf)
+    {
+        int head[8] = { 0x42445350, k, map->w, map->h, PT_WIN_W, PT_WIN_H, B.s.black, sizeof(pt_debug) };
+        memset(buf, 0, HEAD);
+        memcpy(buf, head, sizeof(head));
+        memcpy(buf + sizeof(head), &pt_debug, sizeof(pt_debug));
+        memcpy(buf + sizeof(head) + sizeof(pt_debug), &B.s.g, sizeof(B.s.g));
+        memcpy(buf + HEAD, map->px, map_size);
+        memcpy(buf + n, (const uint8_t *) cells + (k ? CELLS : 0), CELLS);
+        FIO_WriteFile(debug_file, buf, n + CELLS);
+        fio_free(buf);
+    }
+}
+
 /* returns 0 = done, "" = interrupted, or an error message */
 static const char * fuse(const struct job * job)
 {
@@ -798,28 +865,30 @@ static const char * fuse(const struct job * job)
         /* This kind of memory doesn't block the shutter button; the other kind does.
          * One frame is needed with 14 bits, as it comes from the decoder; the last one stays there. */
         if (stop()) { fio_free(reserve1); fio_free(reserve2); msg = ""; goto end; }
+        int size = 0;
+        for (int k = 0; k < s->n; k++) size = MAX(size, (int) B.cr2[k].size);
         shoot = shoot_malloc_suite(0);
         find_memory(shoot);
-        first = take(s->g.pitch * s->g.height);
-        if (!first && !lens_info.job_state)
+        for (int more = 0; more < 2; more++)
         {
-            srm = srm_malloc_suite(1);
-            find_memory(srm);
+            /* these must be in one piece: a photo, as it is on the card, and after decoding */
             first = take(s->g.pitch * s->g.height);
+            packed_mem = first ? take(size) : 0;
+            take_slots(packed_mem ? s->n - 1 : 0);
+            if (more || B.num_slots == s->n - 1 || lens_info.job_state) break;
+            reset_memory();
+            srm = srm_malloc_suite(0);
+            find_memory(srm);
         }
-        if (first)
-        {
-            int size = 0;
-            for (int k = 0; k < s->n; k++) size = MAX(size, (int) B.cr2[k].size);
-            packed_mem = take(size);
-            take_slots(s->n - 1);
-        }
+        if (first && !packed_mem) take_slots(s->n - 1);
     }
     if (reserve1) fio_free(reserve1);
     if (reserve2) fio_free(reserve2);
     for (int i = 0; i < B.pieces; i++) mem_total += (B.mem[i].left + (B.mem[i].p - B.mem[i].start)) / 1024;
     LOG("memory: %d pieces, %d MB, %d slots%s%s", B.pieces, mem_total / 1024, B.num_slots, first ? "" : ", NO FRAME", packed_mem ? "" : ", no input buffer");
+    for (int i = 0; i < B.pieces; i++) LOG("  %x: %d KB", B.mem[i].start, (B.mem[i].left + (B.mem[i].p - B.mem[i].start)) / 1024);
     if (!first) { msg = "Not enough memory"; goto end; }
+    measure_speed(first, s->g.pitch * s->g.height, mem1);
     uint8_t * work = CACHEABLE(mem1), * work2 = CACHEABLE(mem2);
 
     int use_spill = B.num_slots < s->n - 1;
@@ -853,6 +922,11 @@ static const char * fuse(const struct job * job)
             if (k == 0) find_levels(c, frame, line);
             TIMED(map, pt_make_map(&s->g, frame, s->black, &s->map[k], line));
             TIMED(align, ok = pt_align(s, k, frame, (uint16_t *) work));
+            struct pt_debug * d = &pt_debug;
+            if (k == 0) LOG("  levels: %d, %d; f/%d, 1/%d s, iso %d, %d mm", s->black, s->white, B.cr2[0].aperture_x10, 1000000 / MAX(B.cr2[0].shutter_us, 1), B.cr2[0].iso, B.cr2[0].focal_mm);
+            else LOG("  moved %d,%d px; %d of 20 parts found, %d left after %d passes, error %d; %s %d", d->sx, d->sy, d->found, d->left, d->passes, d->err, ok ? "ok" : "NO, reason", d->reason);
+            LOG("  detail %d, brightness %d", s->sharp[k], s->map[k].px[s->map[k].w * (s->map[k].h / 2) + s->map[k].w / 2]);
+            debug_dump(k, &s->map[k], (uint16_t *) work);
         }
         s->usable[k] = ok;
         if (!ok)
@@ -883,7 +957,7 @@ static const char * fuse(const struct job * job)
     LOG("ms: read %d (waited %d), decode %d, check %d, map %d, align %d, convert %d",
         T.read, T.wait, T.decode, T.check, T.map, T.align, T.codes);
     LOG("aligned: %d of %d%s", used, s->n, B.spill ? ", frames on card" : "");
-    if (used < 2) { msg = "Photos could not be aligned\n(blurred, or too different)"; goto end; }
+    if (used < 2) { msg = "Photos could not be aligned\n(blurred, or moved too much). Better:\ncontinuous drive mode, hold the button"; goto end; }
 
     if (B.spill)
     {
@@ -944,6 +1018,7 @@ static const char * fuse(const struct job * job)
 
 end:
     ahead_finish(1);
+    debug_end();
     if (B.spill)
     {
         FIO_CloseFile(B.spill);
@@ -995,15 +1070,10 @@ static void fuse_task()
     }
 
     static char stopped[100];
-    /* LiveView uses the same hardware, and takes a lot of memory bandwidth, too */
     if (log_len > (int) sizeof(log_text) / 2) log_len = 0;
     LOG("start: %d jobs, lv %d, hw decode %d, encode %d, enabled %d", num_jobs, lv, ps_hw_ready(), ps_hw_jpeg_ready(), ps_burst_hw);
-    int pause = num_jobs && lv;
-    if (pause)
-    {
-        PauseLiveView();
-        LOG("LiveView paused: lv %d, busy %d", lv, busy());
-    }
+    lv_was_paused = 0;
+    if (num_jobs) no_liveview();
 
     while (num_jobs)
     {
@@ -1030,7 +1100,7 @@ static void fuse_task()
         if (ps_abort_req) break;
     }
 
-    if (pause) ResumeLiveView();
+    if (lv_was_paused) ResumeLiveView();
     manual = 0;
     ps_burst_fusing = 0;
     ps_running = 0;

@@ -368,11 +368,28 @@ static uint32_t fine_detail(const struct ps_geom * g, const void * frame, int x0
     return sum >> 3;
 }
 
+struct pt_debug pt_debug;
+
+static int align_result(const struct sample * p, const struct pt_warp * w, int reason)
+{
+    pt_debug.reason = reason;
+    pt_debug.left = w->windows;
+    pt_debug.err = w->err;
+    for (int i = 0; i < PT_GRID_X * PT_GRID_Y; i++)
+    {
+        pt_debug.w[i].ok = p[i].ok;
+        pt_debug.w[i].err = p[i].err;
+        for (int e = 0; e < 2; e++) pt_debug.w[i].d[e] = p[i].d[e];
+    }
+    return reason == 0;
+}
+
 int pt_align(struct pt_set * s, int k, const void * frame, uint16_t * mem)
 {
     const struct ps_geom * g = &s->g;
     enum { SIZE = PT_WIN_W * PT_WIN_H, NW = PT_GRID_X * PT_GRID_Y, WW = PT_WIN_W * 4, WH = PT_WIN_H * 4 };
     int aw = g->x2 - g->x1, ah = g->y2 - g->y1;
+    pt_debug = (struct pt_debug) { .sx = 0 };
     s->usable[k] = 0;
     for (int e = 0; e < 2; e++) for (int i = 0; i < 6; i++) s->warp[k].c[e][i] = 0;
     s->warp[k].windows = s->warp[k].err = 0;
@@ -396,7 +413,7 @@ int pt_align(struct pt_set * s, int k, const void * frame, uint16_t * mem)
     {
         int x0 = (g->x1 + 16 + (aw - WW - 32) * (i % PT_GRID_X) / (PT_GRID_X - 1)) & ~7;
         int y0 = (g->y1 + 16 + (ah - WH - 32) * (i / PT_GRID_X) / (PT_GRID_Y - 1)) & ~1;
-        p[i].ok = 0;
+        p[i].ok = p[i].d[0] = p[i].d[1] = 0;
         p[i].err = 0;                   /* all the same at first: with rotation, this says nothing */
         p[i].x = x0 + WW / 2;
         p[i].y = y0 + WH / 2;
@@ -416,19 +433,25 @@ int pt_align(struct pt_set * s, int k, const void * frame, uint16_t * mem)
         p[i].d[0] = d.dx + at[i].x * PS_ONE;
         p[i].d[1] = d.dy + at[i].y * PS_ONE;
         p[i].ok = 1;
+        pt_debug.found++;
+        pt_debug.w[i].ok0 = 1;
+        for (int e = 0; e < 2; e++) pt_debug.w[i].d0[e] = p[i].d[e];
     }
     s->sharp[k] = sharp;
     s->usable[k] = 1;
+    pt_debug.sx = sx; pt_debug.sy = sy;
+    for (int i = 0; i < NW; i++) { pt_debug.w[i].x = at[i].x; pt_debug.w[i].y = at[i].y; }
     if (!k) return 1;
 
     /* Rotation makes the shift vary within a window; now that we know by how
      * much, measure again, until it settles. That's usually after 2 times; with moving
      * objects, the first result can be far off, and it takes longer. */
     s->usable[k] = 0;
-    if (!fit_robust(g, p, NW, &s->warp[k], 400)) return 0;
+    if (!fit_robust(g, p, NW, &s->warp[k], 400)) return align_result(p, &s->warp[k], 1);
     for (int pass = 0; ; pass++)
     {
-        if (pass == 8) return 0;
+        pt_debug.passes = pass;
+        if (pass == 8) return align_result(p, &s->warp[k], 3);
         int start[NW][2];
         for (int i = 0; i < NW; i++)
         {
@@ -462,7 +485,7 @@ int pt_align(struct pt_set * s, int k, const void * frame, uint16_t * mem)
             p[i].d[0] = d.dx + at[i].x * PS_ONE;
             p[i].d[1] = d.dy + at[i].y * PS_ONE;
         }
-        if (!fit_robust(g, p, NW, &s->warp[k], pass ? 100 : 200)) return 0;
+        if (!fit_robust(g, p, NW, &s->warp[k], pass ? 100 : 200)) return align_result(p, &s->warp[k], 2);
         int change = 0;
         for (int i = 0; i < NW; i++)
         {
@@ -475,7 +498,7 @@ int pt_align(struct pt_set * s, int k, const void * frame, uint16_t * mem)
         if (change < (pass < 4 ? 16 : 64)) break;
     }
     s->usable[k] = fit_robust(g, p, NW, &s->warp[k], 80);
-    return s->usable[k];
+    return align_result(p, &s->warp[k], s->usable[k] ? 0 : 4);
 }
 
 void pt_displacement(const struct pt_set * s, int x, int y, int (*d)[2])
